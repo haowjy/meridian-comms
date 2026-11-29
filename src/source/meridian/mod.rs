@@ -38,8 +38,8 @@ use crate::paths;
 use crate::state::write_atomic;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long `machine list`, and then each saved machine's listing, may take:
-/// together under the core's 30 s for a listing across machines. Measured on
+/// How long `machine list`, and each saved machine's listing, may take: in
+/// series on a daemon's first listing, side by side after; either way under the core's 30 s for a listing across machines. Measured on
 /// raspberry asking homebox: 4.9 s alone, 9.5 s beside five other listings;
 /// `ssh` itself gives up connecting after 10.
 const MACHINE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -383,7 +383,12 @@ impl Meridian {
             why: None,
         });
         let mut listed = vec![(this, here?)];
-        let is_saved = |m: &Saved| now.as_ref().map_or(true, |now| now.iter().any(|n| n.id == m.id));
+        // Rows asked for by name count only if the name still means that machine:
+        // a renamed or swapped name would credit its sessions to the wrong one.
+        let is_saved = |m: &Saved| {
+            now.as_ref()
+                .map_or(true, |now| now.iter().any(|n| n.id == m.id && n.name == m.name))
+        };
         for (m, rows) in there.into_iter().filter(|(m, _)| is_saved(m)) {
             out.machines.push(Machine {
                 id: Some(m.id.clone()),
@@ -402,7 +407,7 @@ impl Meridian {
                         id: Some(n.id.clone()),
                         name: Some(n.name.clone()),
                         ok: false,
-                        why: Some("saved since the last listing: listed next time".into()),
+                        why: Some("saved or renamed since the last listing: listed next time".into()),
                     })
                     .collect();
                 out.machines.extend(new);
