@@ -122,7 +122,8 @@ listing across machines takes seconds; it starts one when the newest is over 15 
 Until the first is done, the field shows one option saying it is still listing; with no
 sessions, it says none are running, and so does the line above the fields once that is
 known. A listing over 5 minutes old counts as none, and callers wait for the new one as
-for the first.
+for the first. The daemon lists on its own from the start and whenever the newest is
+4 minutes old (below), so once the first listing is done the form always has one.
 
 A submission is checked against the newest listing, and a session missing from it is an
 error on the form that says to send again, and starts a listing so the next send sees a
@@ -169,14 +170,32 @@ each (`jimyao-pop-os/p41`).
 | any caller but the form, for a word that matched nothing | one listing started after the miss, before the word is reported as matching nothing |
 
 So a handled message waits for a listing only when the newest is over 15 s old: in a busy
-thread, most messages, at 8 to 11 s each on a Raspberry Pi asking one other machine.
+thread, most messages, at about 7 s each on a Raspberry Pi asking two other machines (9 s for the first after
+start, which waits for `machine list`).
+
+**The refresh.** The daemon starts a listing when it starts, and again whenever the newest
+is 4 minutes old, through the same one-at-a-time snapshot, so it never runs a second
+listing beside one a caller started; a caller's listing pushes the next refresh back.
+Four minutes keeps the newest under 5 minutes even when a listing runs its full 30 s, and
+no more often than that, since each listing costs the bot's machine seconds of CPU that
+other sessions there share. A refresh that leaves no listing (it panicked) is tried again
+after 15 s.
+
+**The saved machines.** Meridian's `machine list` costs seconds on a small machine, so a
+listing asks the machines the previous `machine list` named and runs `machine list` beside
+them, for the next. A machine saved since then is named as not answering ("listed next
+time"), so a word that could name a session there is unchecked, not a miss; one removed
+since is left out. Only the first listing after start has no previous answer and waits for
+it. A `machine list` that fails is never read as "no machines": the listing asks the
+machines it last knew and adds the entry with no ID (below).
 
 The worst case is a few fan-outs, all while the thread's lock is held. The message's own
 listing can mean waiting out the one running and then the next. A `to:` word that
 matches nothing then needs one more listing that started after the miss. With every
 machine up that is at most three fan-outs, about 30 s on the Pi before the wakes start;
 four when a fan-out runs past 15 s, since the miss can then wait out a running one too. A machine that hangs makes each fan-out its full
-per-machine limit, about 15 s (2.5 s of `machine list` plus 12 s). The code caps each of
+per-machine limit, 12 s, which `machine list` runs beside (the first listing after start
+waits for it, up to 12 s more). The code caps each of
 the two waits at 75 s, and the wakes, which run at once, at 100 s, so a handled
 message takes at most about 250 s. `send --to`'s 300 s on the client covers that.
 

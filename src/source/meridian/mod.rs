@@ -15,6 +15,7 @@ pub mod router;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -37,8 +38,8 @@ use crate::paths;
 use crate::state::write_atomic;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long `machine list`, and then each saved machine's listing, may take:
-/// together under the core's 30 s for a listing across machines. Measured on
+/// How long `machine list`, and each saved machine's listing, may take: in
+/// series on a daemon's first listing, side by side after; either way under the core's 30 s for a listing across machines. Measured on
 /// raspberry asking homebox: 4.9 s alone, 9.5 s beside five other listings;
 /// `ssh` itself gives up connecting after 10.
 const MACHINE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -60,10 +61,14 @@ pub struct Meridian {
     /// A listing every machine answered has been compared with the
     /// configured projects: each key is warned about once.
     keys_checked: AtomicBool,
+    /// What the newest `machine list` that answered said: the machines the
+    /// next listing asks, while it runs `machine list` again for the one after.
+    saved: Mutex<Option<Vec<Saved>>>,
 }
 
 /// A machine Meridian has saved: the ID that never changes, and the name
 /// it is saved under, which is what `--machine` and `<machine>/<id>` take.
+#[derive(Clone)]
 struct Saved {
     id: String,
     name: String,
@@ -159,6 +164,7 @@ impl Meridian {
             default: m.default.clone(),
             projects,
             keys_checked: AtomicBool::new(false),
+            saved: Mutex::default(),
         })
     }
 
@@ -306,44 +312,66 @@ impl Meridian {
             .collect())
     }
 
+    /// `machine list`, logged, and kept for the next listing when it answers.
+    async fn machine_list(&self) -> Result<Vec<Saved>, ()> {
+        let asked = Instant::now();
+        let saved = self.saved_machines().await;
+        let took = asked.elapsed().as_secs_f32();
+        match saved {
+            Ok(saved) => {
+                tracing::info!("machine list answered in {took:.1} s: {} saved", saved.len());
+                *self.saved.lock().unwrap() = Some(saved.clone());
+                Ok(saved)
+            }
+            Err(e) => {
+                tracing::warn!("the saved machines are not known: machine list failed after {took:.1} s: {e:#}");
+                Err(())
+            }
+        }
+    }
+
+    /// Each of `saved`'s sessions, all asked at once, each within its limit.
+    async fn on_saved(&self, saved: Vec<Saved>) -> Vec<(Saved, Result<Rows>)> {
+        join_all(saved.into_iter().map(|m| async move {
+            let asked = Instant::now();
+            let rows = match tokio::time::timeout(MACHINE_TIMEOUT, self.everywhere(Some(&m.name))).await {
+                Ok(rows) => rows,
+                Err(_) => Err(anyhow::anyhow!("no answer in {} s", MACHINE_TIMEOUT.as_secs())),
+            };
+            let took = asked.elapsed().as_secs_f32();
+            match &rows {
+                Ok(r) => tracing::info!("{} answered in {took:.1} s: {} session(s)", m.name, r.spawns.len()),
+                Err(e) => tracing::warn!("no sessions listed from {} after {took:.1} s: {e:#}", m.name),
+            }
+            (m, rows)
+        }))
+        .await
+    }
+
     /// Every running primary on this machine and each saved one, with the
     /// groups their sessions run in and how each machine answered. Every
     /// machine is asked at once, and each saved one has its own limit: one that
     /// is down or slow contributes nothing, holds the listing no longer than
     /// that, and is named in `machines`.
+    ///
+    /// The saved machines asked are the ones the previous `machine list`
+    /// named, and `machine list` runs beside them: a machine saved since is
+    /// named as not answering and asked next time, and one removed since is
+    /// left out. Only the first listing, with no previous answer, waits for it.
     async fn everything(&self) -> Result<ListResponse> {
         let mut out = ListResponse::default();
+        let known = self.saved.lock().unwrap().clone();
         let elsewhere = async {
-            // The sessions here are still worth listing without the others.
-            let asked = Instant::now();
-            let saved = self.saved_machines().await;
-            let took = asked.elapsed().as_secs_f32();
-            let saved = match saved {
-                Ok(saved) => {
-                    tracing::info!("machine list answered in {took:.1} s: {} saved", saved.len());
-                    saved
+            match known {
+                Some(known) => tokio::join!(self.machine_list(), self.on_saved(known)),
+                None => {
+                    let now = self.machine_list().await;
+                    let listed = self.on_saved(now.as_ref().map_or_else(|_| vec![], Clone::clone)).await;
+                    (now, listed)
                 }
-                Err(e) => {
-                    tracing::warn!("no saved machine's sessions are listed: machine list failed after {took:.1} s: {e:#}");
-                    return Err(());
-                }
-            };
-            Ok(join_all(saved.into_iter().map(|m| async move {
-                let asked = Instant::now();
-                let rows = match tokio::time::timeout(MACHINE_TIMEOUT, self.everywhere(Some(&m.name))).await {
-                    Ok(rows) => rows,
-                    Err(_) => Err(anyhow::anyhow!("no answer in {} s", MACHINE_TIMEOUT.as_secs())),
-                };
-                let took = asked.elapsed().as_secs_f32();
-                match &rows {
-                    Ok(r) => tracing::info!("{} answered in {took:.1} s: {} session(s)", m.name, r.spawns.len()),
-                    Err(e) => tracing::warn!("no sessions listed from {} after {took:.1} s: {e:#}", m.name),
-                }
-                (m, rows)
-            }))
-            .await)
+            }
         };
-        let (here, there) = tokio::join!(self.everywhere(None), elsewhere);
+        let (here, (now, there)) = tokio::join!(self.everywhere(None), elsewhere);
         let this = Saved {
             id: self.id.clone(),
             name: self.machine.clone(),
@@ -355,17 +383,34 @@ impl Meridian {
             why: None,
         });
         let mut listed = vec![(this, here?)];
-        match there {
-            Ok(there) => {
-                for (m, rows) in there {
-                    out.machines.push(Machine {
-                        id: Some(m.id.clone()),
-                        name: Some(m.name.clone()),
-                        ok: rows.is_ok(),
-                        why: rows.as_ref().err().map(|e| format!("{e:#}")),
-                    });
-                    listed.extend(rows.ok().map(|r| (m, r)));
-                }
+        // Rows asked for by name count only if the name still means that machine:
+        // a renamed or swapped name would credit its sessions to the wrong one.
+        let is_saved = |m: &Saved| {
+            now.as_ref()
+                .map_or(true, |now| now.iter().any(|n| n.id == m.id && n.name == m.name))
+        };
+        for (m, rows) in there.into_iter().filter(|(m, _)| is_saved(m)) {
+            out.machines.push(Machine {
+                id: Some(m.id.clone()),
+                name: Some(m.name.clone()),
+                ok: rows.is_ok(),
+                why: rows.as_ref().err().map(|e| format!("{e:#}")),
+            });
+            listed.extend(rows.ok().map(|r| (m, r)));
+        }
+        match &now {
+            Ok(now) => {
+                let new: Vec<Machine> = now
+                    .iter()
+                    .filter(|n| !out.machines.iter().any(|m| m.id.as_ref() == Some(&n.id)))
+                    .map(|n| Machine {
+                        id: Some(n.id.clone()),
+                        name: Some(n.name.clone()),
+                        ok: false,
+                        why: Some("saved or renamed since the last listing: listed next time".into()),
+                    })
+                    .collect();
+                out.machines.extend(new);
             }
             Err(()) => out.machines.push(Machine {
                 id: None,

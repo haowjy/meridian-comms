@@ -93,6 +93,7 @@ pub async fn run() -> Result<()> {
     let surface: Arc<dyn Surface> = slack;
     let routes = routes::Log::open(&paths::state_dir())?;
     let core = Core::new(cfg, surface.clone(), sources, store, who.bot, jev, routes)?;
+    tokio::spawn(core.clone().refresh());
 
     let (tx, rx) = mpsc::channel(4096);
     let (asks, asked) = mpsc::channel(256);

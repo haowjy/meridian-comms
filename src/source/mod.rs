@@ -4,8 +4,8 @@
 //! whatever machine that is, with no config. A source may also keep an inbox, where
 //! its sessions look for messages nobody was woken for: `file`, `inbox_item`,
 //! `offer`, `take` and the second step are optional, and their defaults say "not
-//! supported". A source never starts a session, touches the surface, or keeps
-//! state between calls.
+//! supported". A source never starts a session or touches the surface, and keeps
+//! between calls only what saves a slow call.
 
 pub mod meridian;
 
