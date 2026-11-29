@@ -3,7 +3,9 @@
 //! slow (seconds of CPU on a small machine, seconds more per machine), so one
 //! runs at a time and every caller is answered from the newest one that is
 //! fresh enough for it: a refresh is one fan-out, whoever asked. Which
-//! candidates each caller uses is written once, in `reach`.
+//! candidates each caller uses is written once, in `reach`. The daemon lists
+//! again on its own (`refresh`), so what answers at once always has a
+//! listing to answer from.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,6 +20,11 @@ pub(super) const FRESH: Duration = Duration::from_secs(15);
 /// A listing older than this is not given at all: callers wait for the new
 /// one as for the first.
 const STALE: Duration = Duration::from_secs(300);
+/// The daemon lists again once the newest is this old. Kept under `STALE` by
+/// more than a listing's 30 s limit, so a slow listing still lands before the
+/// newest goes stale; any more often costs the bot's small machine seconds of
+/// CPU it shares with other sessions.
+const REFRESH: Duration = Duration::from_secs(240);
 
 pub struct Online {
     /// The machines `sessions` covers, as their sources name them: the
@@ -57,6 +64,7 @@ pub(super) enum By {
     Thread,
     Client,
     Form,
+    Refresh,
 }
 
 impl By {
@@ -68,6 +76,7 @@ impl By {
             By::Thread => "thread",
             By::Client => "client",
             By::Form => "form",
+            By::Refresh => "refresh",
         }
     }
 }
@@ -191,6 +200,24 @@ impl Core {
                 core.start_listing(&snap, next);
             }
         });
+    }
+
+    /// Lists whenever the newest listing is `REFRESH` old, from the start,
+    /// until the daemon stops. One a caller started counts: the next is due
+    /// `REFRESH` after it.
+    pub async fn refresh(self: Arc<Self>) {
+        loop {
+            let mut shared = self.listing(Need::YoungerThan(REFRESH), By::Refresh);
+            let ended = shared
+                .wait_for(|s| s.running.is_none())
+                .await
+                .map(|s| s.newest.as_ref().map(|l| l.started));
+            let Ok(newest) = ended else { return };
+            // A listing that left none, or only an old one, panicked: it is
+            // tried again after `FRESH`, not at once.
+            let age = newest.map_or(REFRESH, |t| t.elapsed());
+            tokio::time::sleep(REFRESH.saturating_sub(age).max(FRESH)).await;
+        }
     }
 
     /// The newest listing, without starting one, unless it is over 5 minutes
