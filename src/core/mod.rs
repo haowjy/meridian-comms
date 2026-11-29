@@ -3,6 +3,7 @@
 //! come in behind traits.
 
 mod api;
+mod command;
 mod cursor;
 mod deliver;
 mod events;
@@ -147,6 +148,15 @@ impl Listing {
             .map_or(c.ref_.as_str(), String::as_str)
     }
 
+    /// What people call project `id`: its sources' name for it, the first
+    /// that has one (a source lists its own machine first), else the ID.
+    fn project_label<'a>(&'a self, id: &'a str) -> &'a str {
+        self.groups
+            .iter()
+            .find_map(|g| g.project_label.as_deref().filter(|_| g.project == id))
+            .unwrap_or(id)
+    }
+
     /// The machines source `src` looked on.
     fn machines_of(&self, src: usize) -> Vec<Machine> {
         self.machines.iter().filter(|(i, _)| *i == src).map(|(_, m)| m.clone()).collect()
@@ -216,8 +226,18 @@ impl Core {
                 silent.join(" and ")
             )
         } else {
-            format!("`{w}` matches no running session.")
+            format!("`{w}` matches no running session.{}", self.hint(word))
         }
+    }
+
+    /// What a source says to type instead of `word`, which names none of its
+    /// sessions, after a space; empty when none says anything.
+    fn hint(&self, word: &str) -> String {
+        self.sources
+            .iter()
+            .find_map(|s| s.hint(word))
+            .map(|h| format!(" {h}"))
+            .unwrap_or_default()
     }
 
     pub fn new(

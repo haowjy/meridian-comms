@@ -1,10 +1,17 @@
 //! The view: every agent the owner has running, on every machine the sources
 //! reach, grouped by project and group, from the listing the router shares
-//! (`online`). Only the owner sees it: statuses and names are the owner's
-//! agents' own words. Nothing polls: opening it shows the newest listing and
-//! starts a new one when that is over a minute old, Refresh always starts
-//! one (or joins the one running), and the owner's view is published again
-//! whenever the listing changes, by one task, so the newest always wins.
+//! (`online`). Only the owner sees all of it: statuses and names are the
+//! owner's agents' own words.
+//!
+//! It is shown in two places. The owner's own (the Home tab): opening it shows
+//! the newest listing and starts a new one when that is over a minute old,
+//! Refresh always starts one (or joins the one running), and it is published
+//! again whenever the listing changes, by one task, so the newest always wins.
+//! A popup the command opens in a channel: the owner sees all their agents
+//! there, anyone else who may use the command what they could message from
+//! that channel, and Message opens the thread in that channel. It is shown
+//! again once when the listing it was opened during lands, and once after
+//! each Refresh; nothing is kept for it.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -13,9 +20,9 @@ use std::time::Duration;
 use chrono::{Local, Utc};
 use tokio::sync::watch;
 
-use super::online::{By, Listed, Need, Reader, Shared};
+use super::online::{By, FRESH, Listed, Need, Reader, Shared, in_project};
 use super::{Core, Listing, text};
-use crate::model::{Agents, FormFor, Sender, View, ViewAgent, ViewGroup, ViewProject};
+use crate::model::{Agents, Candidate, FormFor, Response, Sender, View, ViewAgent, ViewAt, ViewGroup, ViewProject};
 
 /// Opening the view lists again when the newest listing is older than this.
 /// A listing across machines is several processes on a small machine, and the
@@ -23,9 +30,26 @@ use crate::model::{Agents, FormFor, Sender, View, ViewAgent, ViewGroup, ViewProj
 const REFRESH_AFTER: Duration = Duration::from_secs(60);
 pub(super) const NOT_YOURS: &str = "This shows the owner's agents.";
 
+/// How long a popup waits for the listing that shows it again: the one
+/// running and the next, as `listed_after` waits.
+const POPUP_WAIT: Duration = Duration::from_secs(75);
+
 /// The owner's publisher, told to publish once more by a send.
 #[derive(Default)]
 pub(super) struct Publisher(Mutex<Option<watch::Sender<()>>>);
+
+/// Whose view, and where its Message buttons open a thread.
+enum Lens<'a> {
+    /// The owner's own view: Message opens the thread in a channel of the
+    /// session's project.
+    Home,
+    /// A popup in `conversation`, for someone who may use the command there.
+    Here {
+        conversation: &'a str,
+        project: Option<String>,
+        owner: bool,
+    },
+}
 
 impl Core {
     pub(super) fn is_owner(&self, who: &Sender) -> bool {
@@ -33,11 +57,14 @@ impl Core {
     }
 
     /// `refresh`: list again whatever the newest listing's age.
-    pub(super) fn view(self: &Arc<Self>, viewer: Sender, refresh: bool) {
+    pub(super) fn view(self: &Arc<Self>, viewer: Sender, at: ViewAt, refresh: bool) {
+        if let ViewAt::Popup { .. } = at {
+            return self.popup_again(viewer, at, refresh);
+        }
         if !self.is_owner(&viewer) {
             let surface = self.surface.clone();
             tokio::spawn(async move {
-                if let Err(e) = surface.show(&viewer.id, &View::Note(NOT_YOURS.into())).await {
+                if let Err(e) = surface.show(&viewer.id, &ViewAt::Home, &View::Note(NOT_YOURS.into())).await {
                     tracing::warn!("cannot show {} the view: {e:#}", viewer.id);
                 }
             });
@@ -60,8 +87,8 @@ impl Core {
             loop {
                 let shared = listing.borrow_and_update().clone();
                 asked.borrow_and_update();
-                let view = View::Agents(core.agents(&shared));
-                if let Err(e) = core.surface.show(&viewer.id, &view).await {
+                let view = View::Agents(core.agents(&shared, &Lens::Home));
+                if let Err(e) = core.surface.show(&viewer.id, &ViewAt::Home, &view).await {
                     tracing::warn!("cannot show the owner the view: {e:#}");
                 }
                 // Whatever changed while it was published is published next.
@@ -76,12 +103,65 @@ impl Core {
         });
     }
 
-    /// What the owner's view shows for `shared`.
-    fn agents(&self, shared: &Shared) -> Agents {
-        let refreshing = if shared.running.is_some() { " · refreshing" } else { "" };
+    /// The popup for `sender` in `conversation`, from the newest listing,
+    /// starting one when that is older than `FRESH`.
+    pub(super) fn popup(self: &Arc<Self>, conversation: &str, sender: &Sender) -> Response {
+        let lens = match self.lens(conversation, sender) {
+            Ok(l) => l,
+            Err(why) => return Response::Private(why),
+        };
+        let shared = self.listing(Need::YoungerThan(FRESH), By::Popup).borrow().clone();
+        Response::Popup(View::Agents(self.agents(&shared, &lens)))
+    }
+
+    /// Shows the popup `at` once more when the listing running lands, after
+    /// starting one for `refresh`. A popup closed meanwhile can't be shown,
+    /// which is no error.
+    fn popup_again(self: &Arc<Self>, viewer: Sender, at: ViewAt, refresh: bool) {
+        let ViewAt::Popup { id, conversation } = &at else { return };
+        let (id, conversation) = (id.clone(), conversation.clone());
+        let mut listing = match refresh {
+            true => self.listing(Need::YoungerThan(Duration::ZERO), By::ViewRefresh),
+            false => self.listing(Need::YoungerThan(FRESH), By::Popup),
+        };
+        let core = self.clone();
+        tokio::spawn(async move {
+            let landed = tokio::time::timeout(POPUP_WAIT, listing.wait_for(|s| s.running.is_none())).await;
+            let Ok(Ok(shared)) = landed.map(|r| r.map(|s| s.clone())) else {
+                return;
+            };
+            let view = match core.lens(&conversation, &viewer) {
+                Ok(lens) => View::Agents(core.agents(&shared, &lens)),
+                Err(why) => View::Note(why),
+            };
+            if let Err(e) = core.surface.show(&viewer.id, &at, &view).await {
+                tracing::debug!("popup {id} not shown again (closed, most likely): {e:#}");
+            }
+        });
+    }
+
+    fn lens<'a>(&self, conversation: &'a str, sender: &Sender) -> Result<Lens<'a>, String> {
+        let u = self.form_user(conversation, sender)?;
+        Ok(Lens::Here {
+            conversation,
+            project: u.project,
+            owner: self.is_owner(sender),
+        })
+    }
+
+    /// What a view shows for `shared`.
+    fn agents(&self, shared: &Shared, lens: &Lens) -> Agents {
+        let refreshing = shared.running.is_some();
+        let dots = if refreshing { " · refreshing" } else { "" };
+        let title = match lens {
+            Lens::Here { owner: false, .. } => format!("{}'s agents you can message here", self.cfg.display(&self.cfg.owner)),
+            _ => "Your agents".into(),
+        };
         let Some(Listed { started, listing }) = &shared.newest else {
             return Agents {
-                status: format!("Listing your agents on every machine{refreshing}…"),
+                title,
+                status: format!("Listing the agents on every machine{dots}…"),
+                refreshing,
                 projects: vec![],
                 empty: "Nothing listed yet: this fills in when the listing is done.".into(),
             };
@@ -106,38 +186,54 @@ impl Core {
             status.push("a source did not answer".into());
         }
         Agents {
-            status: format!("{}{refreshing}", status.join(" · ")),
-            projects: self.projects(listing),
+            title,
+            status: format!("{}{dots}", status.join(" · ")),
+            refreshing,
+            projects: self.projects(listing, lens),
             empty: "No agents are running.".into(),
         }
     }
 
+    /// What `lens` shows of the listing, and where its Message opens.
+    fn message(&self, c: &Candidate, lens: &Lens) -> Option<FormFor> {
+        let conversations = match lens {
+            Lens::Home => self.form_conversations(c),
+            Lens::Here { conversation, project, .. } => match c.wakeable && in_project(c, project.as_deref()) {
+                true => vec![conversation.to_string()],
+                false => vec![],
+            },
+        };
+        (!conversations.is_empty()).then(|| FormFor {
+            session: c.ref_.clone(),
+            conversations,
+        })
+    }
+
     /// Candidates and groups by project, then group, across machines: a
-    /// project and a group are named the same on every machine.
-    fn projects(&self, listing: &Listing) -> Vec<ViewProject> {
+    /// project and a group are named the same on every machine. Someone but
+    /// the owner sees only the sessions they could message, and no count of
+    /// what else runs.
+    fn projects(&self, listing: &Listing, lens: &Lens) -> Vec<ViewProject> {
         #[derive(Default)]
         struct Place {
             agents: Vec<ViewAgent>,
             others: u32,
         }
         let now = Utc::now();
-        let mut labels: BTreeMap<Option<&str>, &str> = BTreeMap::new();
         let mut places: BTreeMap<Option<&str>, BTreeMap<Option<&str>, Place>> = BTreeMap::new();
-        // The sources list their own machine first: its label wins.
-        for g in &listing.groups {
-            if let Some(l) = &g.project_label {
-                labels.entry(Some(&g.project)).or_insert(l);
+        let reader = match lens {
+            Lens::Here { owner: false, project, .. } => Reader::Project(project.as_deref()),
+            _ => {
+                for g in &listing.groups {
+                    let place = places.entry(Some(&g.project)).or_default().entry(g.group.as_deref()).or_default();
+                    place.others += g.others;
+                }
+                Reader::View
             }
-            let place = places.entry(Some(&g.project)).or_default().entry(g.group.as_deref()).or_default();
-            place.others += g.others;
-        }
-        let owners = self.reach(listing, Reader::View);
-        for (_, c) in &owners.candidates {
-            let conversations = self.form_conversations(c);
-            let message = (!conversations.is_empty()).then(|| FormFor {
-                session: c.ref_.clone(),
-                conversations,
-            });
+        };
+        let shown = self.reach(listing, reader);
+        for (_, c) in &shown.candidates {
+            let message = self.message(c, lens);
             let place = places
                 .entry(c.project.as_deref())
                 .or_default()
@@ -150,7 +246,7 @@ impl Core {
         }
         let named: BTreeMap<Option<&str>, &str> = places
             .keys()
-            .map(|p| (*p, labels.get(p).copied().or(*p).unwrap_or("No project")))
+            .map(|p| (*p, p.map_or("No project", |p| listing.project_label(p))))
             .collect();
         // Two projects whose folders share a name: each says its ID too.
         let mut uses: BTreeMap<&str, usize> = BTreeMap::new();

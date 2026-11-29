@@ -9,13 +9,19 @@ or gone cold. Reply `to: p41`, and that session gets a one-line notice, reads th
 itself, and answers there. Later messages in the thread go to the same session. Agents
 can start threads and hand work to each other the same way, with `meridian-comms send`.
 
-To start a thread for one session without the picker, type `/agent` in a channel the bot
-is set up for. A form opens: the session field lists, as you type, the sessions running in the
-channel's project on every machine the bot reaches (the form names those machines), and
-a message box. Send it, and the
-bot opens a thread in the channel with your message, under your name, and wakes the
-session you chose. Reply in that thread as usual, `to:` included: Slack doesn't allow
-slash commands in threads, so the form only starts one.
+To start a thread without the picker, type `/agent` in a channel the bot is set up for:
+
+- `/agent p41 check the release notes` opens a thread in the channel with your message,
+  under your name, and wakes session `p41` (`<machine>/p41` when two machines have one).
+- `/agent my-project fix the flaky test` opens the thread and files the message in that
+  project's inbox, where the router picks a session. A project is its name or its ID.
+- `/agent list` (or `ls`, or `/agent` alone) opens a list of the sessions you can message
+  from the channel, each with a Message button that opens a form for it.
+- `/agent help` says all this.
+
+A word that names no session or project here is an error only you see; it is never
+guessed into an inbox. Reply in the thread as usual, `to:` included: Slack doesn't allow
+slash commands in threads, so `/agent` only starts one.
 
 The bot's **Home tab** (in Slack's sidebar under Apps, click the bot, then Home) shows
 the owner's agents on every machine Meridian has saved: grouped by project and work
@@ -186,4 +192,6 @@ at <https://api.slack.com/apps>, then one reinstall: add the `/agent` slash comm
 sure the `commands` scope is listed, switch the Home tab on under App Home, and subscribe
 to the `app_home_opened` bot event. Then reinstall the app to the workspace; the tokens
 don't change. `meridian-comms setup` prints the full manifest, and
-[docs/slack-setup.md](docs/slack-setup.md) has the steps.
+[docs/slack-setup.md](docs/slack-setup.md) has the steps. An app made before `/agent`
+took words needs its usage hint and description set by hand under Slash Commands, as
+that page says.

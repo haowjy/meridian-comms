@@ -116,8 +116,8 @@ impl Core {
             SurfaceEvent::Message(m) => self.accept(m),
             SurfaceEvent::Action(a) if self.cfg.channel(&a.conversation).is_some() => self.enqueue(Job::Action(a)),
             SurfaceEvent::Action(_) => {}
-            SurfaceEvent::ViewOpened(viewer) => self.view(viewer, false),
-            SurfaceEvent::ViewRefresh(viewer) => self.view(viewer, true),
+            SurfaceEvent::ViewOpened(viewer, at) => self.view(viewer, at, false),
+            SurfaceEvent::ViewRefresh(viewer, at) => self.view(viewer, at, true),
         }
     }
 
@@ -331,7 +331,7 @@ impl Core {
         } else if out.woken.is_empty() {
             // A message someone named a session for was addressed: it is not filed.
             if rule {
-                self.file(&mut st, m, person).await;
+                self.file(&mut st, &inc, person, project.as_deref()).await;
                 // A person's answer to the router's question about the item
                 // that still waits: it is routed once more, with the answer.
                 if pcfg.agent != AgentMark::Always
@@ -540,7 +540,7 @@ impl Core {
             // The pause notice already said the message waits for Continue.
         } else if out.woken.is_empty() {
             if let (Some(sender), true) = (&sender, picks.iter().all(|(_, p)| matches!(p, Pick::Rule))) {
-                self.file(st, msg, sender).await;
+                self.file(st, &inc, sender, project).await;
             }
             st.explained = true;
             let filed = filing::note(st);

@@ -56,7 +56,7 @@ pub fn activity(a: Option<&Activity>, now: DateTime<Utc>) -> String {
     let Some(a) = a else { return "activity unknown".into() };
     match a.state {
         ActivityState::Working => "working".into(),
-        ActivityState::Waiting => "waiting on its user".into(),
+        ActivityState::Waiting => "waiting on you".into(),
         ActivityState::Idle => {
             let idle = a
                 .since

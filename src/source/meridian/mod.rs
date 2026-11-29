@@ -104,6 +104,9 @@ struct Row {
     /// Only in a `--global` listing.
     #[serde(default)]
     project_id: Option<String>,
+    /// What people call the project, from Meridian 0.29.
+    #[serde(default)]
+    project_name: Option<String>,
     #[serde(default)]
     project_root: Option<String>,
 }
@@ -425,11 +428,15 @@ impl Meridian {
             struct Seen {
                 groups: BTreeMap<Option<String>, u32>,
                 roots: Vec<(bool, String)>,
+                name: Option<String>,
             }
             let mut projects: BTreeMap<String, Seen> = BTreeMap::new();
             for mut row in rows.spawns {
                 let Some(project) = row.project_id.take() else { continue };
-                let Seen { groups, roots } = projects.entry(project.clone()).or_default();
+                let Seen { groups, roots, name } = projects.entry(project.clone()).or_default();
+                if name.is_none() {
+                    *name = row.project_name.take().filter(|n| !n.trim().is_empty());
+                }
                 let candidate = row.kind == "primary";
                 // A primary that is starting or ending can't take a message
                 // and is no other session either: it is not counted.
@@ -442,8 +449,8 @@ impl Meridian {
                     out.candidates.push(self.candidate(&machine, &project, row));
                 }
             }
-            for (project, Seen { groups, roots }) in projects {
-                let project_label = project_label(&roots);
+            for (project, Seen { groups, roots, name }) in projects {
+                let project_label = name.or_else(|| project_label(&roots));
                 out.groups.extend(groups.into_iter().map(|(group, others)| Group {
                     machine: machine.id.clone(),
                     project: project.clone(),
@@ -483,6 +490,12 @@ impl Meridian {
         let activity = match row.activity.as_deref() {
             Some("turn_active" | "starting" | "finalizing") => Some(Activity {
                 state: ActivityState::Working,
+                since: None,
+                warm_until: None,
+                note: None,
+            }),
+            Some("waiting") => Some(Activity {
+                state: ActivityState::Waiting,
                 since: None,
                 warm_until: None,
                 note: None,
@@ -627,9 +640,11 @@ async fn check_version(or_else: &str) -> Result<()> {
 
 /// Whether a failed `spawn show` says the chat does not exist. Meridian's
 /// kind for that is `not_found`: at the top of the error here (on stderr), and
-/// inside `error` through `--machine` (on stdout). An unknown machine is
-/// `not_found` too, and such a machine lists no candidates. Every other kind,
-/// `failed` among them, is a machine that could not be asked.
+/// inside `error` on stdout through `--machine`, which passes the far side's
+/// exit status through (0.29: `{"error": {"kind": "not_found", "text": "Chat
+/// 'c9' not found on NAME"}, "ok": false}`). An unknown machine is `not_found` too,
+/// and such a machine lists no candidates. Every other kind, `failed` among
+/// them, is a machine that could not be asked.
 fn not_found(out: &std::process::Output) -> bool {
     [&out.stdout, &out.stderr]
         .into_iter()
@@ -859,6 +874,14 @@ impl Source for Meridian {
                 .and_then(|m| m.name.as_deref())
         };
         Some(format!("{id} on {}", name.unwrap_or(machine)))
+    }
+
+    fn hint(&self, word: &str) -> Option<String> {
+        let id = word.rsplit('/').next().unwrap_or(word);
+        let chat = id
+            .strip_prefix('c')
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        chat.then(|| format!("`{id}` is a chat ID: name a session by its spawn ID (`p41`), as the list of sessions shows it."))
     }
 
     /// A bare spawn ID could be on any machine; anything else names its

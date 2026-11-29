@@ -4,7 +4,8 @@
 use std::time::Duration;
 
 use super::Core;
-use crate::model::{FileRequest, Msg, Posted};
+use super::deliver::Incoming;
+use crate::model::{FileRequest, Posted};
 use crate::state::{FiledItem, Question, ThreadState};
 
 /// Every inbox request but an offer. The thread's lock is held across `file`
@@ -12,12 +13,12 @@ use crate::state::{FiledItem, Question, ThreadState};
 pub(super) const INBOX_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl Core {
-    /// Files `m`, which the rule woke nobody for, with the first source that
-    /// has an inbox, unless the thread's earlier item still waits there. The
+    /// Files `m`, which the rule woke nobody for, for `project`, with the first
+    /// source that has an inbox, unless the thread's earlier item still waits there. The
     /// thread file is saved at once: the item's route request is already on
     /// its way. A failure is logged and the message waits as `pending` alone.
     /// The caller holds the thread's lock.
-    pub(super) async fn file(&self, st: &mut ThreadState, m: &Msg, sender: &str) {
+    pub(super) async fn file(&self, st: &mut ThreadState, m: &Incoming, sender: &str, project: Option<&str>) {
         if let Some(f) = &st.filed {
             let waits = match self.sources.iter().find(|s| s.name() == f.source) {
                 None => Ok(false),
@@ -38,7 +39,7 @@ impl Core {
         }
         let req = FileRequest {
             text: m.text.clone(),
-            project: self.cfg.channel(&m.conversation).and_then(|c| c.project.clone()),
+            project: project.map(String::from),
             reply_to: format!("@{}", self.message_ref(&m.conversation, &m.thread)),
             via_ref: self.message_ref(&m.conversation, &m.id),
             via_sender: sender.to_string(),

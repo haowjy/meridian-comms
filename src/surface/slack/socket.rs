@@ -75,7 +75,7 @@ async fn session(slack: &Slack, tx: &mpsc::Sender<SurfaceEvent>, asks: &mpsc::Se
             }
         };
         if let (Some(id), Some((kind, interaction))) = (v["envelope_id"].as_str(), form::parse(&v).or_else(|| home::message(&v))) {
-            answers.push(answer(slack, asks, id.to_string(), kind, interaction));
+            answers.push(answer(slack, asks, tx, id.to_string(), kind, interaction));
             continue;
         }
         if let Some(id) = v["envelope_id"].as_str() {
@@ -137,7 +137,14 @@ async fn session(slack: &Slack, tx: &mpsc::Sender<SurfaceEvent>, asks: &mpsc::Se
 
 /// The acknowledgement of an interaction's envelope, with the core's answer
 /// in it: due within Slack's 3 s of the envelope's arrival.
-async fn answer(slack: &Slack, asks: &mpsc::Sender<Interacted>, id: String, kind: form::Kind, i: crate::model::Interaction) -> String {
+async fn answer(
+    slack: &Slack,
+    asks: &mpsc::Sender<Interacted>,
+    events: &mpsc::Sender<SurfaceEvent>,
+    id: String,
+    kind: form::Kind,
+    i: crate::model::Interaction,
+) -> String {
     let deadline = Instant::now() + form::ACK_WITHIN;
     let (tx, rx) = oneshot::channel();
     let response = match asks.send((i, tx)).await {
@@ -145,7 +152,7 @@ async fn answer(slack: &Slack, asks: &mpsc::Sender<Interacted>, id: String, kind
         Err(_) => None,
     };
     let mut ack = json!({ "envelope_id": id });
-    if let Some(p) = form::ack(slack, kind, response, deadline).await {
+    if let Some(p) = form::ack(slack, kind, response, deadline, events).await {
         ack["payload"] = p;
     }
     ack.to_string()

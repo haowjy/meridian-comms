@@ -1,49 +1,68 @@
-//! The Home tab: the view of the agents, published per person with
-//! `views.publish`. Its events are Slack's `app_home_opened` for the Home tab
-//! (the Messages tab sends the same event, and is not the view) and the clicks
-//! on its buttons, which carry no channel or message. Refresh is an event;
-//! Message must open the form within Slack's 3 s, so it goes the form's way.
+//! The view of the agents, in two places with the same blocks: the Home tab,
+//! published per person with `views.publish`, and the popup `/agent` opens, a
+//! modal shown again with `views.update`. Their events are Slack's
+//! `app_home_opened` for the Home tab (the Messages tab sends the same event,
+//! and is not the view) and the clicks on their buttons, which carry no
+//! channel or message: the popup carries its channel in `private_metadata`.
+//! Refresh is an event; Message must open the form within Slack's 3 s, so it
+//! goes the form's way, pushed over the popup.
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::form::Kind;
+use super::form::{Kind, person};
 use super::{MAX_LABEL, SECTION_TEXT, Slack, plain};
-use crate::model::{Agents, FormFor, Interaction, Sender, SurfaceEvent, View};
+use crate::model::{Agents, FormFor, Interaction, SurfaceEvent, View, ViewAt};
 
 const REFRESH: &str = "home-refresh";
 const MESSAGE: &str = "home-message";
+const POPUP: &str = "agent-popup";
 /// Slack's limits: blocks in a view, a header's text, a context's text, a button's value.
 const MAX_BLOCKS: usize = 100;
 const HEADER_TEXT: usize = 150;
 const CONTEXT_TEXT: usize = 2000;
 const MAX_BUTTON_VALUE: usize = 2000;
 
-fn person(id: &str) -> Sender {
-    Sender {
-        id: id.to_string(),
-        app: false,
-    }
+/// What the popup carries to its clicks.
+#[derive(Serialize, Deserialize)]
+struct Meta {
+    /// The channel it was opened in, where Message opens the thread.
+    #[serde(rename = "c")]
+    conversation: String,
 }
 
 /// An `events_api` event that opened the Home tab.
 pub(super) fn opened(event: &Value) -> Option<SurfaceEvent> {
     (event["type"] == "app_home_opened" && event["tab"] == "home").then_some(())?;
-    Some(SurfaceEvent::ViewOpened(person(event["user"].as_str()?)))
+    Some(SurfaceEvent::ViewOpened(person(event["user"].as_str()?), ViewAt::Home))
 }
 
-/// The first action of a click on the Home tab, and who clicked.
-fn home_click(p: &Value) -> Option<(&Value, &str)> {
-    if p["type"] != "block_actions" || p["view"]["type"] != "home" {
+/// The first action of a click on the Home tab or the popup, who clicked,
+/// and where.
+fn click(p: &Value) -> Option<(&Value, &str, ViewAt)> {
+    let view = &p["view"];
+    if p["type"] != "block_actions" {
         return None;
     }
-    Some((p["actions"].get(0)?, p["user"]["id"].as_str()?))
+    let at = match view["type"].as_str()? {
+        "home" => ViewAt::Home,
+        "modal" if view["callback_id"] == POPUP => {
+            let meta: Meta = serde_json::from_str(view["private_metadata"].as_str()?).ok()?;
+            ViewAt::Popup {
+                id: view["id"].as_str()?.to_string(),
+                conversation: meta.conversation,
+            }
+        }
+        _ => return None,
+    };
+    Some((p["actions"].get(0)?, p["user"]["id"].as_str()?, at))
 }
 
 /// An `interactive` payload that is the Refresh button.
 pub(super) fn refresh(p: &Value) -> Option<SurfaceEvent> {
-    let (action, user) = home_click(p)?;
-    (action["action_id"] == REFRESH).then(|| SurfaceEvent::ViewRefresh(person(user)))
+    let (action, user, at) = click(p)?;
+    (action["action_id"] == REFRESH).then(|| SurfaceEvent::ViewRefresh(person(user), at))
 }
 
 /// An envelope that is a Message button: the form, opened with its trigger.
@@ -52,7 +71,7 @@ pub(super) fn message(envelope: &Value) -> Option<(Kind, Interaction)> {
         return None;
     }
     let p = &envelope["payload"];
-    let (action, user) = home_click(p)?;
+    let (action, user, at) = click(p)?;
     if action["action_id"] != MESSAGE {
         return None;
     }
@@ -60,6 +79,7 @@ pub(super) fn message(envelope: &Value) -> Option<(Kind, Interaction)> {
     Some((
         Kind::Click {
             trigger: p["trigger_id"].as_str()?.to_string(),
+            push: matches!(at, ViewAt::Popup { .. }),
         },
         Interaction::ViewMessage { sender: person(user), to },
     ))
@@ -90,7 +110,7 @@ pub(super) fn blocks(view: &View) -> Vec<Value> {
         View::Agents(a) => a,
     };
     let mut out = vec![
-        json!({"type": "section", "text": plain("Your agents", SECTION_TEXT),
+        json!({"type": "section", "text": plain(&a.title, SECTION_TEXT),
                "accessory": button("Refresh", REFRESH, None)}),
         context(&a.status),
     ];
@@ -147,18 +167,35 @@ pub(super) fn blocks(view: &View) -> Vec<Value> {
     out
 }
 
-pub(super) async fn show(slack: &Slack, viewer: &str, view: &View) -> Result<()> {
-    let body = json!({"user_id": viewer, "view": {"type": "home", "blocks": blocks(view)}});
-    slack.web.json("views.publish", &body).await?;
+/// The popup opened in `conversation`, showing `view`.
+pub(super) fn popup(conversation: &str, view: &View) -> Value {
+    let meta = Meta {
+        conversation: conversation.to_string(),
+    };
+    json!({
+        "type": "modal", "callback_id": POPUP,
+        "private_metadata": serde_json::to_string(&meta).expect("plain strings"),
+        "title": plain("Agents", 24), "close": plain("Close", 24),
+        "blocks": blocks(view),
+    })
+}
+
+pub(super) async fn show(slack: &Slack, viewer: &str, at: &ViewAt, view: &View) -> Result<()> {
+    let (method, body) = match at {
+        ViewAt::Home => (
+            "views.publish",
+            json!({"user_id": viewer, "view": {"type": "home", "blocks": blocks(view)}}),
+        ),
+        ViewAt::Popup { id, conversation } => ("views.update", json!({"view_id": id, "view": popup(conversation, view)})),
+    };
+    slack.web.json(method, &body).await?;
     Ok(())
 }
 
 /// A modal that says `t`, for a click that has no channel to answer in.
-pub(super) async fn notice(slack: &Slack, trigger: &str, t: &str) -> Result<()> {
-    let view = json!({
+pub(super) fn notice(t: &str) -> Value {
+    json!({
         "type": "modal", "title": plain("meridian-comms", 24), "close": plain("OK", 24),
         "blocks": [text(t)],
-    });
-    slack.web.json("views.open", &json!({"trigger_id": trigger, "view": view})).await?;
-    Ok(())
+    })
 }

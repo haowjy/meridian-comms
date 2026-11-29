@@ -1,8 +1,9 @@
 //! The form: a person opens it in a channel, chooses one session and writes a
 //! message, and sending it opens a thread there with the message, delivered as
-//! that person's choice of the session. Every answer here is due within the
-//! surface's few seconds, so it reads only the newest listing (`online`);
-//! what may take longer (the wake) runs after the answer.
+//! that person's choice of the session. The typed command sends the same way
+//! (`command.rs`). Every answer here is due within the surface's few seconds,
+//! so it reads only the newest listing (`online`); what may take longer (the
+//! wake, the filing) runs after the answer.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -14,20 +15,20 @@ use tokio::sync::{mpsc, watch};
 
 use super::deliver::{How, Incoming};
 use super::online::{By, Need, Online, Reader};
-use super::{Core, Listing, text, view};
+use super::{Core, Listing, filing, text};
 use crate::config::AgentMark;
 use crate::model::{
     FailKind, Failure, Form, FormConversation, FormField, Interacted, Interaction, MenuGroup, MenuOption, PostRequest, Posted, Response,
     Sender,
 };
-use crate::state::{Pick, ThreadState};
+use crate::state::{Pending, Pick, ThreadState};
 
 /// How long an answer may take inside the daemon; the surface's own limit is
 /// a little longer.
 const ANSWER: Duration = Duration::from_millis(2200);
 /// How long a submission waits for a listing, leaving the rest of `ANSWER`
 /// for the post.
-const SUBMIT_WAIT: Duration = Duration::from_millis(1200);
+pub(super) const SUBMIT_WAIT: Duration = Duration::from_millis(1200);
 /// How long a sent form is remembered: a surface sends a form again only
 /// while it is still open.
 const SENT_KEEP: Duration = Duration::from_secs(3600);
@@ -41,23 +42,32 @@ type PostOutcome = watch::Receiver<Option<Result<(), String>>>;
 pub(super) struct Sent(Mutex<HashMap<String, (Instant, PostOutcome)>>);
 
 /// Who may use the form, where.
-struct User<'a> {
-    person: &'a String,
-    agent: AgentMark,
-    project: Option<String>,
+pub(super) struct User<'a> {
+    pub person: &'a String,
+    pub agent: AgentMark,
+    /// The channel's project.
+    pub project: Option<String>,
+}
+
+/// Where a checked message goes once it is posted.
+pub(super) enum To {
+    /// Delivered as the person's choice of this session: its person and ref.
+    Session(String, String),
+    /// Filed in this project's inbox, as a message nobody was woken for.
+    Inbox(String),
 }
 
 /// What a checked submission delivers.
-struct Accepted {
-    conversation: String,
-    person: String,
-    agent: AgentMark,
-    project: Option<String>,
-    /// The chosen session's person and ref.
-    chosen: (String, String),
-    body: String,
+pub(super) struct Accepted {
+    pub conversation: String,
+    pub person: String,
+    pub agent: AgentMark,
+    /// The channel's project.
+    pub project: Option<String>,
+    pub to: To,
+    pub body: String,
     /// The listing the choice was checked against, which the delivery uses.
-    listing: Arc<Listing>,
+    pub listing: Arc<Listing>,
 }
 
 impl Core {
@@ -75,8 +85,14 @@ impl Core {
     async fn interact(self: &Arc<Self>, i: Interaction) -> Response {
         let deadline = Instant::now() + ANSWER;
         match i {
-            Interaction::Form { conversation, sender } => self.form(&[conversation], &sender, None).await,
-            Interaction::ViewMessage { sender, .. } if !self.is_owner(&sender) => Response::Private(view::NOT_YOURS.into()),
+            Interaction::Command {
+                id,
+                conversation,
+                sender,
+                text,
+            } => self.command(&id, &conversation, &sender, &text, deadline).await,
+            // Checked as the form is: the person, the channel, and a session
+            // they could message from it.
             Interaction::ViewMessage { sender, to } => self.form(&to.conversations, &sender, Some(to.session)).await,
             Interaction::Suggest {
                 conversation,
@@ -109,7 +125,7 @@ impl Core {
 
     /// The form for one of `conversations`: those that are configured and
     /// share the first one's project. The person's errors go to them alone.
-    async fn form(self: &Arc<Self>, conversations: &[String], sender: &Sender, session: Option<String>) -> Response {
+    pub(super) async fn form(self: &Arc<Self>, conversations: &[String], sender: &Sender, session: Option<String>) -> Response {
         let Some(first) = conversations.iter().find(|c| self.cfg.channel(c).is_some()) else {
             return Response::Private("This channel isn't set up for meridian-comms: use the form in one of its channels.".into());
         };
@@ -128,10 +144,9 @@ impl Core {
             })
             .collect();
         let online = self.online(Reader::Project(u.project.as_deref()), Duration::ZERO).await;
-        // The view's choice is a session the newest listing has.
-        let newest = self.newest();
+        // Shown as the newest listing shows it, if this person could message it here.
         let chosen = session.map(|r| {
-            let found = newest.as_ref().and_then(|l| Some((l, l.find(&r)?.1.clone())));
+            let found = online.sessions.as_ref().and_then(|l| Some((l, l.find(&r)?.1.clone())));
             MenuOption {
                 label: found.map_or_else(
                     || text::clean(&r),
@@ -149,7 +164,7 @@ impl Core {
 
     /// A form is for a configured channel and a person in the directory who
     /// is not an agent's account; the error says so to whoever asked.
-    fn form_user(&self, conversation: &str, sender: &Sender) -> Result<User<'_>, String> {
+    pub(super) fn form_user(&self, conversation: &str, sender: &Sender) -> Result<User<'_>, String> {
         let Some(ch) = self.cfg.channel(conversation) else {
             return Err("This channel isn't set up for meridian-comms: use the form in one of its channels.".into());
         };
@@ -209,11 +224,24 @@ impl Core {
         body: String,
         deadline: Instant,
     ) -> Result<(), (FormField, String)> {
+        self.post_checked(form, deadline, self.check(conversation, sender, session, body))
+            .await
+    }
+
+    /// Posts what `check` accepts and answers with how the post went; the
+    /// wake or the filing runs after the answer. `form` sent again gets the
+    /// first send's answer, and `check` is not run again.
+    pub(super) async fn post_checked(
+        self: &Arc<Self>,
+        form: &str,
+        deadline: Instant,
+        check: impl Future<Output = Result<Accepted, (FormField, String)>>,
+    ) -> Result<(), (FormField, String)> {
         let sent = self.forms.0.lock().unwrap().get(form).map(|(_, o)| o.clone());
         let outcome = match sent {
             Some(o) => o,
             None => {
-                let accepted = self.check(conversation, sender, session, body).await?;
+                let accepted = check.await?;
                 let mut forms = self.forms.0.lock().unwrap();
                 forms.retain(|_, (at, _)| at.elapsed() < SENT_KEEP);
                 match forms.get(form) {
@@ -278,9 +306,7 @@ impl Core {
             return Err(bad(format!("Still listing the sessions on {on}: send again in a moment.")));
         };
         let Some((_, c)) = listing.resolve(&r) else {
-            // The form answers from the newest listing alone: a session that
-            // started since is in the next, which starts now.
-            drop(self.listing(Need::StartedAfter(Instant::now()), By::Form));
+            self.list_after_miss();
             let shown = self.show(&listing, &r);
             return Err(bad(if self.unchecked(&listing, &r) {
                 format!("{} Send again in a moment.", self.why_not(&listing, &r))
@@ -288,15 +314,14 @@ impl Core {
                 format!("`{shown}` isn't among the sessions running on {on}: send again in a moment, or choose another.")
             }));
         };
-        Ok(Accepted {
-            conversation: conversation.to_string(),
-            person: u.person.clone(),
-            agent: u.agent,
-            project: u.project.clone(),
-            chosen: (c.person.clone(), c.ref_.clone()),
-            body,
-            listing: listing.clone(),
-        })
+        let to = To::Session(c.person.clone(), c.ref_.clone());
+        Ok(u.accept(conversation, to, body, listing.clone()))
+    }
+
+    /// The form and the command answer from the newest listing alone: a
+    /// session that started since is in the next, which starts now.
+    pub(super) fn list_after_miss(self: &Arc<Self>) {
+        drop(self.listing(Need::StartedAfter(Instant::now()), By::Form));
     }
 
     /// Posts the message for its person as a new thread, says on `posted` how
@@ -310,7 +335,7 @@ impl Core {
             person,
             agent,
             project,
-            chosen: (for_person, r),
+            to,
             body,
             listing,
         } = a;
@@ -332,24 +357,34 @@ impl Core {
                 let why = text::clean(&format!("{e:#}"));
                 // A post that may have gone out stays remembered: sending the form
                 // again must not post it twice.
-                let error = if Failure::kind_of(&e) == FailKind::MaybeSent {
-                    let typable = listing.find(&r).map_or(r.as_str(), |(_, c)| listing.typable(c));
-                    format!(
-                        "Slack may have posted the message without saying so ({why}), and nobody was woken. Look in the channel: if it is there, reply `to: {}` in its thread; if not, cancel and use the form again.",
-                        text::clean(typable)
-                    )
-                } else {
-                    self.forms.0.lock().unwrap().remove(form);
-                    format!("The message could not be posted ({why}). Send again.")
+                let error = match (Failure::kind_of(&e), &to) {
+                    (FailKind::MaybeSent, To::Session(_, r)) => {
+                        let typable = listing.find(r).map_or(r.as_str(), |(_, c)| listing.typable(c));
+                        format!(
+                            "Slack may have posted the message without saying so ({why}), and nobody was woken. Look in the channel: if it is there, reply `to: {}` in its thread; if not, send it again.",
+                            text::clean(typable)
+                        )
+                    }
+                    (FailKind::MaybeSent, To::Inbox(_)) => format!(
+                        "Slack may have posted the message without saying so ({why}), and it was not filed. Look in the channel before you send it again."
+                    ),
+                    _ => {
+                        self.forms.0.lock().unwrap().remove(form);
+                        format!("The message could not be posted ({why}). Send again.")
+                    }
                 };
                 posted.send_replace(Some(Err(error)));
                 return;
             }
         };
-        if let Err(e) = self
-            .deliver_form(&conversation, &id, &person, agent, project, (for_person, r), body, &listing)
-            .await
-        {
+        let delivered = match to {
+            To::Session(for_person, r) => {
+                self.deliver_form(&conversation, &id, &person, agent, project, (for_person, r), body, &listing)
+                    .await
+            }
+            To::Inbox(project) => self.file_form(&conversation, &id, &person, &project, body, &listing).await,
+        };
+        if let Err(e) = delivered {
             tracing::error!("form message {conversation}/{id}: {e:#}");
         }
     }
@@ -366,26 +401,8 @@ impl Core {
         body: String,
         listing: &Listing,
     ) -> Result<()> {
-        // As `send` does: the thread's lock and file before the wake, so a reply
-        // that arrives meanwhile waits its turn, and `read` names the author.
-        let _guard = self.lock(conversation, id).await;
-        let mut st = self
-            .store
-            .load_thread(conversation, id)?
-            .unwrap_or_else(|| ThreadState::new(conversation, id));
-        st.authors.insert(id.to_string(), person.to_string());
-        self.store.save_thread(&st)?;
-
+        let (_guard, mut st, inc) = self.thread_for(conversation, id, person, body).await?;
         let owner = self.cfg.owner.clone();
-        let inc = Incoming {
-            conversation: conversation.into(),
-            thread: id.into(),
-            link: self.surface.link(conversation, id, id),
-            id: id.into(),
-            from: self.cfg.display(person),
-            sent: Utc::now(),
-            text: body,
-        };
         tracing::info!("{person} chose `{r}` with the form in {conversation}/{id}");
         let picks = [(for_person, Pick::Refs(vec![r]))];
         let how = How {
@@ -408,10 +425,72 @@ impl Core {
         }
         self.store.save_thread(&st)
     }
+
+    /// The thread a posted message opened, locked and saved with its author
+    /// before anything is woken or filed, as `send` does: a reply that arrives
+    /// meanwhile waits its turn, and `read` names the author.
+    async fn thread_for(
+        &self,
+        conversation: &str,
+        id: &str,
+        person: &str,
+        body: String,
+    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, ThreadState, Incoming)> {
+        let guard = self.lock(conversation, id).await;
+        let mut st = self
+            .store
+            .load_thread(conversation, id)?
+            .unwrap_or_else(|| ThreadState::new(conversation, id));
+        st.authors.insert(id.to_string(), person.to_string());
+        self.store.save_thread(&st)?;
+        let inc = Incoming {
+            conversation: conversation.into(),
+            thread: id.into(),
+            link: self.surface.link(conversation, id, id),
+            id: id.into(),
+            from: self.cfg.display(person),
+            sent: Utc::now(),
+            text: body,
+        };
+        Ok((guard, st, inc))
+    }
+
+    /// Files the message in `project`'s inbox, as a message the rule woke
+    /// nobody for, and posts the picker for the project's sessions under it.
+    async fn file_form(&self, conversation: &str, id: &str, person: &str, project: &str, body: String, listing: &Listing) -> Result<()> {
+        let (_guard, mut st, inc) = self.thread_for(conversation, id, person, body).await?;
+        let owner = self.cfg.owner.clone();
+        tracing::info!("{person} filed {conversation}/{id} for project {project} with the command");
+        st.pending = Some(Pending {
+            message: id.to_string(),
+            picks: [(owner.clone(), Pick::Rule)].into_iter().collect(),
+        });
+        self.file(&mut st, &inc, person, Some(project)).await;
+        st.explained = true;
+        let text = self.explain(&owner, Some(project), listing, &[], filing::note(&st).as_deref(), &[], true);
+        let menu = self.menu(&owner, listing);
+        let post = self.say_with(conversation, id, text, menu).await;
+        filing::posted(&mut st, post);
+        self.store.save_thread(&st)
+    }
+}
+
+impl User<'_> {
+    pub(super) fn accept(&self, conversation: &str, to: To, body: String, listing: Arc<Listing>) -> Accepted {
+        Accepted {
+            conversation: conversation.to_string(),
+            person: self.person.clone(),
+            agent: self.agent,
+            project: self.project.clone(),
+            to,
+            body,
+            listing,
+        }
+    }
 }
 
 /// "this-machine", or "a, b": the machines a listing covers.
-fn machines(online: &Online) -> String {
+pub(super) fn machines(online: &Online) -> String {
     match online.machines.as_slice() {
         [] => "no machine (no source is configured)".into(),
         m => m.iter().map(|m| text::clean(m)).collect::<Vec<_>>().join(", "),

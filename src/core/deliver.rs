@@ -289,7 +289,7 @@ impl Core {
         let now = Utc::now();
         let mut groups: Vec<MenuGroup> = vec![];
         for (_, c) in listing.for_person(person) {
-            let place = c.project.as_deref().or(c.group.as_deref());
+            let place = c.project.as_deref().map(|p| listing.project_label(p)).or(c.group.as_deref());
             let label = match place {
                 Some(p) => format!("{} · {}", self.cfg.display(person), text::clean(p)),
                 None => self.cfg.display(person),
@@ -351,7 +351,9 @@ impl Core {
         }
         if running {
             let ours: Vec<_> = listing.for_person(person).collect();
-            let place = project.map(|p| format!(" in {}", text::clean(p))).unwrap_or_default();
+            let place = project
+                .map(|p| format!(" in {}", text::clean(listing.project_label(p))))
+                .unwrap_or_default();
             if ours.is_empty() {
                 out.push_str(&format!("No running sessions for {person}{place}.\n"));
             } else {
