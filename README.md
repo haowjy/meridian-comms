@@ -14,7 +14,8 @@ To start a thread without the picker, type `/agent` in a channel the bot is set 
 - `/agent p41 check the release notes` opens a thread in the channel with your message,
   under your name, and wakes session `p41` (`<machine>/p41` when two machines have one).
 - `/agent my-project fix the flaky test` opens the thread and files the message in that
-  project's inbox, where the router picks a session. A project is its name or its ID.
+  project's inbox, where the router picks a session. A project is its name or its ID,
+  and works with nothing running in it.
 - `/agent list` (or `ls`, or `/agent` alone) opens a list of the sessions you can message
   from the channel, each with a Message button that opens a form for it.
 - `/agent help` says all this.

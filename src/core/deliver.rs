@@ -296,7 +296,7 @@ impl Core {
             };
             let option = MenuOption {
                 value: c.ref_.clone(),
-                label: text::option_label(&self.show(listing, &c.ref_), c, now),
+                label: text::option_label(&self.show(listing, &c.ref_), c, now, false),
             };
             match groups.iter_mut().find(|g| g.label == label) {
                 Some(g) => g.options.push(option),

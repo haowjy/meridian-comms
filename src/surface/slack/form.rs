@@ -71,6 +71,7 @@ pub(super) fn parse(envelope: &Value) -> Option<(Kind, Interaction)> {
     match envelope["type"].as_str()? {
         "slash_commands" => {
             let (trigger, user, channel) = (p["trigger_id"].as_str()?, p["user_id"].as_str()?, p["channel_id"].as_str()?);
+            let (name, reply) = (p["command"].as_str()?, p["response_url"].as_str().unwrap_or_default());
             // Slack escapes its three control characters in the command's text.
             let text = p["text"].as_str().unwrap_or_default();
             let text = text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
@@ -82,9 +83,11 @@ pub(super) fn parse(envelope: &Value) -> Option<(Kind, Interaction)> {
                 },
                 Interaction::Command {
                     id: trigger.to_string(),
+                    name: name.to_string(),
                     conversation: channel.to_string(),
                     sender: person(user),
                     text,
+                    reply: reply.to_string(),
                 },
             ))
         }
@@ -133,6 +136,12 @@ pub(super) fn parse(envelope: &Value) -> Option<(Kind, Interaction)> {
         }
         _ => None,
     }
+}
+
+/// A command's answer is mrkdwn, where `<…>` would be a link: the usage's
+/// `<session>` must show as typed.
+pub(super) fn escaped(t: &str) -> String {
+    t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 pub(super) fn person(id: &str) -> Sender {
@@ -219,8 +228,11 @@ pub(super) async fn ack(
             let refreshing = matches!(&v, View::Agents(a) if a.refreshing);
             match opened(slack, &trigger, "list of sessions", home::popup(&channel, &v), deadline).await {
                 Ok(Some(id)) if refreshing => {
+                    // Never waits behind the event stream: the acknowledgement is due.
                     let at = ViewAt::Popup { id, conversation: channel };
-                    let _ = events.send(SurfaceEvent::ViewOpened(person(&user), at)).await;
+                    if let Err(e) = events.try_send(SurfaceEvent::ViewOpened(person(&user), at)) {
+                        tracing::warn!("the popup will not be shown again when the listing lands: {e}");
+                    }
                     None
                 }
                 Ok(_) => None,
@@ -247,10 +259,7 @@ pub(super) async fn ack(
             }
             None
         }
-        // The reply is mrkdwn, where `<…>` would be a link: the usage's `<session>` must show as typed.
-        (Kind::Command { .. }, Some(Response::Private(t))) => {
-            Some(json!({"text": t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")}))
-        }
+        (Kind::Command { .. }, Some(Response::Private(t))) => Some(json!({"text": escaped(&t)})),
         (Kind::Command { .. }, Some(Response::Done)) => None,
         (Kind::Command { .. }, _) => Some(json!({"text": late})),
         (Kind::Suggest, Some(Response::Options { groups, note })) => Some(match note {

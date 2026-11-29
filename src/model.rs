@@ -93,6 +93,20 @@ pub struct ListResponse {
     /// missing from `candidates` may run on one that did not.
     #[serde(default)]
     pub machines: Vec<Machine>,
+    /// The projects this source files messages for, whether anything runs in
+    /// them or not.
+    #[serde(default)]
+    pub projects: Vec<InboxProject>,
+}
+
+/// A project a source files messages for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboxProject {
+    pub id: String,
+    /// What people call it, when the source has seen that: the name they
+    /// type for it, and what they are shown in place of its ID.
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 /// One `(machine, project, group)` with something running in it. A later
@@ -355,13 +369,16 @@ pub struct Action {
 /// `Response` goes back on.
 #[derive(Debug, Clone)]
 pub enum Interaction {
-    /// A person typed the command in `conversation`, with `text` after it.
-    /// `id` names this one command, as `form` names a form in `Submit`.
+    /// A person typed the command `name` in `conversation`, with `text`
+    /// after it. `id` names this one command, as `form` names a form in
+    /// `Submit`; `reply` is what `Surface::reply` answers it on later.
     Command {
         id: String,
+        name: String,
         conversation: String,
         sender: Sender,
         text: String,
+        reply: String,
     },
     /// A person clicked Message in a view: the form, with the session chosen
     /// and the conversations it may use.

@@ -231,7 +231,7 @@ impl Core {
             ));
         }
         // Resolve where it goes.
-        let (conv, ch, requested): (String, &Channel, Option<Msg>) = match &target {
+        let (conv, requested): (String, Option<Msg>) = match &target {
             Target::Channel(name) => {
                 let (conv, ch) = self.resolve_channel(who, name)?;
                 if text.is_none() {
@@ -243,7 +243,7 @@ impl Core {
                         format!("channel {name:?} has no project and does not allow sessions to open threads (post = true)")
                     ));
                 }
-                (conv, ch, None)
+                (conv, None)
             }
             Target::Message(r) => {
                 let (conv, id) = self.parse_message_ref(r)?;
@@ -255,11 +255,9 @@ impl Core {
                 let Some(msg) = msgs.into_iter().find(|m| m.id == id) else {
                     bail!(not_found(r))
                 };
-                (conv, ch, Some(msg))
+                (conv, Some(msg))
             }
         };
-        let project = ch.project.clone();
-
         // Who `--to` names, before anything is posted.
         let mut persons = vec![];
         let mut words = vec![];
@@ -284,6 +282,7 @@ impl Core {
             }
             None => ThreadState::new(&conv, ""),
         };
+        let project = self.thread_project(&st);
         if !to.is_empty() && st.paused {
             bail!(Failure::new(
                 FailKind::NotAllowed,

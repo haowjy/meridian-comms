@@ -11,7 +11,8 @@
 //! there, anyone else who may use the command what they could message from
 //! that channel, and Message opens the thread in that channel. It is shown
 //! again once when the listing it was opened during lands, and once after
-//! each Refresh; nothing is kept for it.
+//! each Refresh, which lists again for the owner and takes a listing no older
+//! than 15 s for anyone else; nothing is kept for it.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -115,12 +116,13 @@ impl Core {
     }
 
     /// Shows the popup `at` once more when the listing running lands, after
-    /// starting one for `refresh`. A popup closed meanwhile can't be shown,
-    /// which is no error.
+    /// starting one for the owner's `refresh`; anyone else's takes one no
+    /// older than `FRESH`, so a guest can't keep the machines listing. A popup
+    /// closed meanwhile can't be shown, which is no error.
     fn popup_again(self: &Arc<Self>, viewer: Sender, at: ViewAt, refresh: bool) {
         let ViewAt::Popup { id, conversation } = &at else { return };
         let (id, conversation) = (id.clone(), conversation.clone());
-        let mut listing = match refresh {
+        let mut listing = match refresh && self.is_owner(&viewer) {
             true => self.listing(Need::YoungerThan(Duration::ZERO), By::ViewRefresh),
             false => self.listing(Need::YoungerThan(FRESH), By::Popup),
         };
@@ -220,6 +222,7 @@ impl Core {
             others: u32,
         }
         let now = Utc::now();
+        let owner = !matches!(lens, Lens::Here { owner: false, .. });
         let mut places: BTreeMap<Option<&str>, BTreeMap<Option<&str>, Place>> = BTreeMap::new();
         let reader = match lens {
             Lens::Here { owner: false, project, .. } => Reader::Project(project.as_deref()),
@@ -240,7 +243,7 @@ impl Core {
                 .entry(c.group.as_deref())
                 .or_default();
             place.agents.push(ViewAgent {
-                line: text::option_label(&self.show(listing, &c.ref_), c, now),
+                line: text::option_label(&self.show(listing, &c.ref_), c, now, owner),
                 message,
             });
         }

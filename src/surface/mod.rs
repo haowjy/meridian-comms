@@ -40,6 +40,9 @@ pub trait Surface: Send + Sync {
     /// A conversation's top-level messages after `from` (or the latest `limit`), oldest first.
     async fn recent(&self, conversation: &str, from: Option<&str>, limit: Option<usize>) -> Result<Vec<Msg>>;
     async fn whoami(&self, conversations: &[String]) -> Result<WhoAmI>;
+    /// Answers a command once more, after its acknowledgement, to the person
+    /// who typed it alone: `reply` is the one its `Interaction::Command` carried.
+    async fn reply(&self, reply: &str, text: &str) -> Result<()>;
     /// Replaces what person `viewer` (their ID on this surface) sees of the
     /// agents `at` with `view`.
     async fn show(&self, viewer: &str, at: &ViewAt, view: &View) -> Result<()>;

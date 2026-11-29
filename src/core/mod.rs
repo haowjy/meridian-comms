@@ -26,10 +26,10 @@ use tokio::sync::{OwnedMutexGuard, mpsc};
 
 use crate::config::Config;
 use crate::jev::Jev;
-use crate::model::{Candidate, FailKind, Failure, Group, ListResponse, Machine, Msg, SurfaceEvent, WakeRequest, WakeResult};
+use crate::model::{Candidate, FailKind, Failure, Group, InboxProject, ListResponse, Machine, Msg, SurfaceEvent, WakeRequest, WakeResult};
 use crate::routes;
 use crate::source::Source;
-use crate::state::Store;
+use crate::state::{Store, ThreadState};
 use crate::surface::Surface;
 use cursor::Cursor;
 use events::Job;
@@ -83,6 +83,8 @@ pub struct Listing {
     pub candidates: Vec<(usize, Candidate)>,
     pub groups: Vec<Group>,
     pub machines: Vec<(usize, Machine)>,
+    /// The projects the sources file messages for, running anything or not.
+    pub projects: Vec<InboxProject>,
     /// The sources that failed or timed out: whatever they reach is unchecked.
     pub failed: Vec<usize>,
 }
@@ -96,6 +98,7 @@ impl Listing {
         }
         self.groups.extend(r.groups);
         self.machines.extend(r.machines.into_iter().map(|m| (src, m)));
+        self.projects.extend(r.projects);
     }
 
     /// A listing in which every source failed.
@@ -122,9 +125,11 @@ impl Listing {
         self.candidates.iter().filter(move |(_, c)| c.person == person)
     }
 
-    /// The candidates `word` names by one of their `names`.
+    /// The candidates `word` names by one of their `names`, ignoring case.
     fn named<'a>(&'a self, word: &'a str) -> impl Iterator<Item = &'a (usize, Candidate)> + 'a {
-        self.candidates.iter().filter(move |(_, c)| c.names.iter().any(|n| n == word))
+        self.candidates
+            .iter()
+            .filter(move |(_, c)| c.names.iter().any(|n| n.eq_ignore_ascii_case(word)))
     }
 
     /// A `to:` or `--to` word: a ref, or a name exactly one candidate has.
@@ -154,6 +159,7 @@ impl Listing {
         self.groups
             .iter()
             .find_map(|g| g.project_label.as_deref().filter(|_| g.project == id))
+            .or_else(|| self.projects.iter().find_map(|p| p.label.as_deref().filter(|_| p.id == id)))
             .unwrap_or(id)
     }
 
@@ -352,6 +358,15 @@ impl Core {
                 BTreeMap::new()
             }
         }
+    }
+
+    /// The project a thread's messages go to: its channel's, else the one
+    /// the thread was filed for.
+    fn thread_project(&self, st: &ThreadState) -> Option<String> {
+        self.cfg
+            .channel(&st.conversation)
+            .and_then(|c| c.project.clone())
+            .or_else(|| st.project.clone())
     }
 
     /// `channel-name/ts`: how a message is named to sessions.

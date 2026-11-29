@@ -370,6 +370,12 @@ impl Surface for Slack {
         })
     }
 
+    async fn reply(&self, reply: &str, text: &str) -> Result<()> {
+        let body = json!({"response_type": "ephemeral", "text": form::escaped(text)});
+        self.web.respond(reply, &body).await?;
+        Ok(())
+    }
+
     async fn show(&self, viewer: &str, at: &ViewAt, view: &View) -> Result<()> {
         home::show(self, viewer, at, view).await
     }

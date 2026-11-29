@@ -32,7 +32,7 @@ use super::{RefStart, Source};
 use crate::config::{Config, MeridianConfig, is_id};
 use crate::model::{
     Activity, ActivityState, CallerKind, Candidate, DecideRequest, Decision, FailKind, Failure, FileRequest, Filed, Group, IdentifyRequest,
-    IdentifyResult, InboxItem, ListResponse, Machine, NoticeKind, OfferResult, Offered, Session, WakeRequest, WakeResult,
+    IdentifyResult, InboxItem, InboxProject, ListResponse, Machine, NoticeKind, OfferResult, Offered, Session, WakeRequest, WakeResult,
 };
 use crate::paths;
 use crate::state::write_atomic;
@@ -61,6 +61,9 @@ pub struct Meridian {
     /// A listing every machine answered has been compared with the
     /// configured projects: each key is warned about once.
     keys_checked: AtomicBool,
+    /// What people call each configured project, as a listing last showed
+    /// it: a project with nothing running is still named by it.
+    labels: Mutex<BTreeMap<String, String>>,
     /// What the newest `machine list` that answered said: the machines the
     /// next listing asks, while it runs `machine list` again for the one after.
     saved: Mutex<Option<Vec<Saved>>>,
@@ -167,6 +170,7 @@ impl Meridian {
             default: m.default.clone(),
             projects,
             keys_checked: AtomicBool::new(false),
+            labels: Mutex::default(),
             saved: Mutex::default(),
         })
     }
@@ -451,6 +455,9 @@ impl Meridian {
             }
             for (project, Seen { groups, roots, name }) in projects {
                 let project_label = name.or_else(|| project_label(&roots));
+                if let Some(l) = project_label.clone().filter(|_| self.projects.contains_key(&project)) {
+                    self.labels.lock().unwrap().insert(project.clone(), l);
+                }
                 out.groups.extend(groups.into_iter().map(|(group, others)| Group {
                     machine: machine.id.clone(),
                     project: project.clone(),
@@ -460,6 +467,16 @@ impl Meridian {
                 }));
             }
         }
+        let labels = self.labels.lock().unwrap();
+        out.projects = self
+            .projects
+            .keys()
+            .map(|id| InboxProject {
+                id: id.clone(),
+                label: labels.get(id).cloned(),
+            })
+            .collect();
+        drop(labels);
         self.check_keys(&out);
         Ok(out)
     }

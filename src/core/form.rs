@@ -13,6 +13,7 @@ use anyhow::Result;
 use chrono::Utc;
 use tokio::sync::{mpsc, watch};
 
+use super::command::Command;
 use super::deliver::{How, Incoming};
 use super::online::{By, Need, Online, Reader};
 use super::{Core, Listing, filing, text};
@@ -33,21 +34,46 @@ pub(super) const SUBMIT_WAIT: Duration = Duration::from_millis(1200);
 /// while it is still open.
 const SENT_KEEP: Duration = Duration::from_secs(3600);
 
-type PostOutcome = watch::Receiver<Option<Result<(), String>>>;
+/// How a post goes, once its task knows. A task that ends without saying
+/// is `MaybeSent`.
+pub(super) type Posting = watch::Receiver<Option<Landed>>;
 
-/// Forms already sent, by form ID, with how each one's post went. A form sent
-/// again, because the answer to the first send was lost or late, is answered
-/// from here and never posted or woken twice.
+/// Forms and commands already sent, by ID, with how each one's post went. One
+/// sent again, because the answer to the first send was lost or late, is
+/// answered from here and never posted or woken twice.
 #[derive(Default)]
-pub(super) struct Sent(Mutex<HashMap<String, (Instant, PostOutcome)>>);
+pub(super) struct Sent(Mutex<HashMap<String, (Instant, Posting)>>);
 
-/// Who may use the form, where.
+/// How a post went.
+#[derive(Clone)]
+pub(super) enum Landed {
+    /// Posted: the wake or the filing runs now.
+    Posted,
+    /// Known not to have gone out, and forgotten: sending again posts again.
+    NotPosted(String),
+    /// May have gone out without the surface saying so (`why`), and nobody
+    /// was woken and nothing filed. Remembered, so sending again posts
+    /// nothing. `wake`: what to reply `to:` with in its thread, for a session.
+    MaybeSent { why: String, wake: Option<String> },
+}
+
+/// What a checked send's post did by the answer's deadline.
+pub(super) enum Outcome {
+    Landed(Landed),
+    /// Still posting: how it goes comes on this.
+    Posting(Posting),
+}
+
+/// Who may use the form and the command, where.
 pub(super) struct User<'a> {
     pub person: &'a String,
     pub agent: AgentMark,
-    /// The channel's project.
+    /// The channel's name and project.
+    pub channel: &'a str,
     pub project: Option<String>,
 }
+
+pub(super) const NOT_SET_UP: &str = "This channel isn't set up for meridian-comms: use one of its channels.";
 
 /// Where a checked message goes once it is posted.
 pub(super) enum To {
@@ -87,10 +113,19 @@ impl Core {
         match i {
             Interaction::Command {
                 id,
+                name,
                 conversation,
                 sender,
                 text,
-            } => self.command(&id, &conversation, &sender, &text, deadline).await,
+                reply,
+            } => {
+                let c = Command {
+                    id: &id,
+                    name: &name,
+                    reply: &reply,
+                };
+                self.command(c, &conversation, &sender, &text, deadline).await
+            }
             // Checked as the form is: the person, the channel, and a session
             // they could message from it.
             Interaction::ViewMessage { sender, to } => self.form(&to.conversations, &sender, Some(to.session)).await,
@@ -127,7 +162,7 @@ impl Core {
     /// share the first one's project. The person's errors go to them alone.
     pub(super) async fn form(self: &Arc<Self>, conversations: &[String], sender: &Sender, session: Option<String>) -> Response {
         let Some(first) = conversations.iter().find(|c| self.cfg.channel(c).is_some()) else {
-            return Response::Private("This channel isn't set up for meridian-comms: use the form in one of its channels.".into());
+            return Response::Private(NOT_SET_UP.into());
         };
         let u = match self.form_user(first, sender) {
             Ok(u) => u,
@@ -150,7 +185,7 @@ impl Core {
             MenuOption {
                 label: found.map_or_else(
                     || text::clean(&r),
-                    |(l, c)| text::option_label(&self.show(l, &c.ref_), &c, Utc::now()),
+                    |(l, c)| text::option_label(&self.show(l, &c.ref_), &c, Utc::now(), false),
                 ),
                 value: r,
             }
@@ -166,12 +201,13 @@ impl Core {
     /// is not an agent's account; the error says so to whoever asked.
     pub(super) fn form_user(&self, conversation: &str, sender: &Sender) -> Result<User<'_>, String> {
         let Some(ch) = self.cfg.channel(conversation) else {
-            return Err("This channel isn't set up for meridian-comms: use the form in one of its channels.".into());
+            return Err(NOT_SET_UP.into());
         };
         match self.cfg.person_by_slack(&sender.id) {
             Some((person, p)) if p.agent != AgentMark::Always => Ok(User {
                 person,
                 agent: p.agent,
+                channel: &ch.name,
                 project: ch.project.clone(),
             }),
             _ => Err("Only people in meridian-comms' directory can hand a message to a session.".into()),
@@ -224,59 +260,60 @@ impl Core {
         body: String,
         deadline: Instant,
     ) -> Result<(), (FormField, String)> {
-        self.post_checked(form, deadline, self.check(conversation, sender, session, body))
-            .await
+        let outcome = self
+            .post_checked(form, deadline, self.check(conversation, sender, session, body))
+            .await?;
+        let bad = |e: String| Err((FormField::Session, e));
+        match outcome {
+            Outcome::Landed(Landed::Posted) => Ok(()),
+            Outcome::Landed(Landed::NotPosted(why)) => bad(format!("The message could not be posted ({why}). Send again.")),
+            // Sending this form again gets this answer again: only a new form posts.
+            Outcome::Landed(Landed::MaybeSent { why, wake }) => bad(match wake {
+                Some(w) => format!(
+                    "Slack may have posted the message without saying so ({why}), and nobody was woken. Look in the channel: if it is there, reply `to: {w}` in its thread; if not, send it from a new form."
+                ),
+                None => format!(
+                    "Slack may have posted the message without saying so ({why}), and nobody was woken. Look in the channel before you send it from a new form."
+                ),
+            }),
+            Outcome::Posting(_) => bad("Still posting the message: wait a moment, then send again.".into()),
+        }
     }
 
-    /// Posts what `check` accepts and answers with how the post went; the
-    /// wake or the filing runs after the answer. `form` sent again gets the
-    /// first send's answer, and `check` is not run again.
+    /// Posts what `check` accepts and says how the post went by `deadline`;
+    /// the wake or the filing runs after. `id` sent again gets the first
+    /// send's outcome, and `check` is not run again. An error is `check`'s:
+    /// nothing was posted.
     pub(super) async fn post_checked(
         self: &Arc<Self>,
-        form: &str,
+        id: &str,
         deadline: Instant,
         check: impl Future<Output = Result<Accepted, (FormField, String)>>,
-    ) -> Result<(), (FormField, String)> {
-        let sent = self.forms.0.lock().unwrap().get(form).map(|(_, o)| o.clone());
-        let outcome = match sent {
+    ) -> Result<Outcome, (FormField, String)> {
+        let sent = self.forms.0.lock().unwrap().get(id).map(|(_, o)| o.clone());
+        let posting = match sent {
             Some(o) => o,
             None => {
                 let accepted = check.await?;
                 let mut forms = self.forms.0.lock().unwrap();
                 forms.retain(|_, (at, _)| at.elapsed() < SENT_KEEP);
-                match forms.get(form) {
+                match forms.get(id) {
                     // Sent again while this send was being checked.
                     Some((_, o)) => o.clone(),
                     None => {
                         let (tx, rx) = watch::channel(None);
-                        forms.insert(form.to_string(), (Instant::now(), rx.clone()));
-                        let (core, form) = (self.clone(), form.to_string());
-                        tokio::spawn(async move { core.open_thread(&form, accepted, tx).await });
+                        forms.insert(id.to_string(), (Instant::now(), rx.clone()));
+                        let (core, id) = (self.clone(), id.to_string());
+                        tokio::spawn(async move { core.open_thread(&id, accepted, tx).await });
                         rx
                     }
                 }
             }
         };
-        let mut outcome = outcome;
-        let bad = |e: String| (FormField::Session, e);
-        let waited = tokio::time::timeout_at(deadline.into(), outcome.wait_for(Option::is_some))
-            .await
-            .map(|r| r.map(|v| v.clone()));
-        match waited {
-            Ok(Ok(Some(Err(e)))) => Err(bad(e)),
-            Ok(Ok(_)) => Ok(()),
-            // The post's task ended (a panic) before it said how the post went.
-            // Forgotten, so the form doesn't wait on an answer that never comes.
-            Ok(Err(_)) => {
-                self.forms
-                    .0
-                    .lock()
-                    .unwrap()
-                    .retain(|f, (_, o)| f != form || !o.same_channel(&outcome));
-                Err(bad("The message could not be posted. Send again.".into()))
-            }
-            Err(_) => Err(bad("Still posting the message: wait a moment, then send again.".into())),
-        }
+        Ok(match tokio::time::timeout_at(deadline.into(), landed(posting.clone())).await {
+            Ok(l) => Outcome::Landed(l),
+            Err(_) => Outcome::Posting(posting),
+        })
     }
 
     /// A send that may be posted: a channel and person that may use the form,
@@ -326,10 +363,10 @@ impl Core {
 
     /// Posts the message for its person as a new thread, says on `posted` how
     /// that went, and delivers it as the person's choice of the session, the
-    /// way a `to:` line opening a thread is. A post known not to have gone out
-    /// forgets the form, so sending it again posts again; one that may have
-    /// gone out keeps it, and the error says where to look.
-    async fn open_thread(&self, form: &str, a: Accepted, posted: watch::Sender<Option<Result<(), String>>>) {
+    /// way a `to:` line opening a thread is, or files it. A post known not to
+    /// have gone out forgets `key`, so sending it again posts again; one that
+    /// may have gone out keeps it.
+    async fn open_thread(&self, key: &str, a: Accepted, posted: watch::Sender<Option<Landed>>) {
         let Accepted {
             conversation,
             person,
@@ -349,31 +386,26 @@ impl Core {
         };
         let id = match self.surface.post(req).await {
             Ok(Posted { id }) => {
-                posted.send_replace(Some(Ok(())));
+                posted.send_replace(Some(Landed::Posted));
                 id
             }
             Err(e) => {
                 tracing::error!("form message in {conversation}: cannot post: {e:#}");
                 let why = text::clean(&format!("{e:#}"));
-                // A post that may have gone out stays remembered: sending the form
-                // again must not post it twice.
-                let error = match (Failure::kind_of(&e), &to) {
-                    (FailKind::MaybeSent, To::Session(_, r)) => {
-                        let typable = listing.find(r).map_or(r.as_str(), |(_, c)| listing.typable(c));
-                        format!(
-                            "Slack may have posted the message without saying so ({why}), and nobody was woken. Look in the channel: if it is there, reply `to: {}` in its thread; if not, send it again.",
-                            text::clean(typable)
-                        )
-                    }
-                    (FailKind::MaybeSent, To::Inbox(_)) => format!(
-                        "Slack may have posted the message without saying so ({why}), and it was not filed. Look in the channel before you send it again."
-                    ),
+                let landed = match Failure::kind_of(&e) {
+                    FailKind::MaybeSent => Landed::MaybeSent {
+                        why,
+                        wake: match &to {
+                            To::Session(_, r) => Some(text::clean(listing.find(r).map_or(r.as_str(), |(_, c)| listing.typable(c)))),
+                            To::Inbox(_) => None,
+                        },
+                    },
                     _ => {
-                        self.forms.0.lock().unwrap().remove(form);
-                        format!("The message could not be posted ({why}). Send again.")
+                        self.forms.0.lock().unwrap().remove(key);
+                        Landed::NotPosted(why)
                     }
                 };
-                posted.send_replace(Some(Err(error)));
+                posted.send_replace(Some(landed));
                 return;
             }
         };
@@ -382,7 +414,7 @@ impl Core {
                 self.deliver_form(&conversation, &id, &person, agent, project, (for_person, r), body, &listing)
                     .await
             }
-            To::Inbox(project) => self.file_form(&conversation, &id, &person, &project, body, &listing).await,
+            To::Inbox(inbox) => self.file_form(&conversation, &id, &person, (project, &inbox), body, &listing).await,
         };
         if let Err(e) = delivered {
             tracing::error!("form message {conversation}/{id}: {e:#}");
@@ -457,8 +489,21 @@ impl Core {
 
     /// Files the message in `project`'s inbox, as a message the rule woke
     /// nobody for, and posts the picker for the project's sessions under it.
-    async fn file_form(&self, conversation: &str, id: &str, person: &str, project: &str, body: String, listing: &Listing) -> Result<()> {
+    /// In a channel with no project of its own (`channel`), the thread keeps
+    /// `project` for its later messages.
+    async fn file_form(
+        &self,
+        conversation: &str,
+        id: &str,
+        person: &str,
+        (channel, project): (Option<String>, &str),
+        body: String,
+        listing: &Listing,
+    ) -> Result<()> {
         let (_guard, mut st, inc) = self.thread_for(conversation, id, person, body).await?;
+        if channel.is_none() {
+            st.project = Some(project.to_string());
+        }
         let owner = self.cfg.owner.clone();
         tracing::info!("{person} filed {conversation}/{id} for project {project} with the command");
         st.pending = Some(Pending {
@@ -503,5 +548,17 @@ fn where_(online: &Online) -> String {
     match &online.sessions {
         Some(l) if l.failed.is_empty() && l.candidates.is_empty() => format!("No sessions are running on {on}."),
         _ => format!("Sessions on {on}. Sending opens a thread and wakes the one you choose."),
+    }
+}
+
+/// How the post `posting` watches went, once it has gone. A post's task that
+/// ended without saying may have posted.
+pub(super) async fn landed(mut posting: Posting) -> Landed {
+    match posting.wait_for(Option::is_some).await {
+        Ok(l) => l.clone().expect("waited for it"),
+        Err(_) => Landed::MaybeSent {
+            why: "the daemon's post failed".into(),
+            wake: None,
+        },
     }
 }

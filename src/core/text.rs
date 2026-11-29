@@ -52,11 +52,13 @@ pub fn duration(d: chrono::Duration) -> String {
     }
 }
 
-pub fn activity(a: Option<&Activity>, now: DateTime<Utc>) -> String {
+/// `to_owner`: said to the owner alone, the person a waiting session waits on.
+pub fn activity(a: Option<&Activity>, now: DateTime<Utc>, to_owner: bool) -> String {
     let Some(a) = a else { return "activity unknown".into() };
     match a.state {
         ActivityState::Working => "working".into(),
-        ActivityState::Waiting => "waiting on you".into(),
+        ActivityState::Waiting if to_owner => "waiting on you".into(),
+        ActivityState::Waiting => "waiting for an answer".into(),
         ActivityState::Idle => {
             let idle = a
                 .since
@@ -92,19 +94,19 @@ pub fn candidate_line(head: &str, c: &Candidate, now: DateTime<Utc>) -> String {
         .into_iter()
         .flatten()
         .map(clean)
-        .chain([activity(c.activity.as_ref(), now)])
+        .chain([activity(c.activity.as_ref(), now, false)])
         .collect();
     format!("{head} {}", facts.join(" · "))
 }
 
 /// An option in a menu: how the session is shown, label, model and
-/// activity. A surface cuts it to fit.
-pub fn option_label(shown: &str, c: &Candidate, now: DateTime<Utc>) -> String {
+/// activity, `to_owner` as `activity` takes it. A surface cuts it to fit.
+pub fn option_label(shown: &str, c: &Candidate, now: DateTime<Utc>, to_owner: bool) -> String {
     let facts: Vec<String> = [c.label.as_deref(), c.model.as_deref()]
         .into_iter()
         .flatten()
         .map(clean)
-        .chain([activity(c.activity.as_ref(), now)])
+        .chain([activity(c.activity.as_ref(), now, to_owner)])
         .collect();
     format!("{shown} · {}", facts.join(" · "))
 }

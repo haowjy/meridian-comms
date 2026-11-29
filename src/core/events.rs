@@ -233,7 +233,7 @@ impl Core {
         if st.is_handled(&m.id) {
             return Ok(Flow::Done);
         }
-        let project = self.cfg.channel(&m.conversation).and_then(|c| c.project.clone());
+        let project = self.thread_project(&st);
         let owner = self.cfg.owner.clone();
         let first = m.id == m.thread;
         let agent_like = m.sender.app || pcfg.agent != AgentMark::No;
@@ -413,7 +413,7 @@ impl Core {
         let Some(mut st) = self.store.load_thread(&a.conversation, &a.thread)? else {
             return Ok(());
         };
-        let project = self.cfg.channel(&a.conversation).and_then(|c| c.project.clone());
+        let project = self.thread_project(&st);
         let mut refs = self.known_refs(&st);
         if a.name == "continue" {
             let was_paused = st.paused;
