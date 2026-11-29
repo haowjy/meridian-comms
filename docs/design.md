@@ -79,8 +79,51 @@ bot then edits the picker post: the menu and button go, and a line says who chos
 Refs the sources no longer list are named in a reply and left out. A click in a paused
 thread takes the choice and wakes nobody, as a `to:` line does.
 
+**The command** (on Slack, `/agent`) is typed in a configured channel, and its first
+word says what it does (`src/core/command.rs`; Slack sends the words in the payload's
+`text`):
+
+| Typed | Does |
+|---|---|
+| `<session> <message>` | The session as people type it (`p41`, `<machine>/p41`, its ref), resolved against the newest listing as a form's submission is. Posts the message as a new thread for the person and delivers it as their choice of the session, the form's own path. |
+| `<project> <message>` | A project this channel covers, by its ID or its label, ignoring case. A channel with a project covers that one; a channel with none covers every project the sources file for (`ListResponse.projects`; for Meridian, the `[sources.meridian.projects]` keys), whether anything runs in it or not. Posts the message as a new thread for the person and files it in that project's inbox as a message the rule woke nobody for, with the picker for that project's sessions under it, so the router picks. |
+| `list`, `ls` | The popup (below). |
+| `help` | The usage, privately. |
+| nothing | The popup. The form is reached from its Message buttons. |
+
+Words are tried in that order: `list`, `ls` and `help` win over a project of that name,
+which is still reached by its ID; a session over a project; and a project ID over another
+project's label. A word that is none of these is a private error with the usage, never
+guessed into an inbox: a mistyped session must not reach the router. A word that could
+name a session on a machine that didn't answer gets the form's answer for that and starts
+a listing; one two sessions share lists what to type for each; a label two projects share
+asks for the ID. A word that names nothing lists the projects the channel covers by what
+can be typed for each. Session words, like project words, ignore case (`P41`). A
+session or project with no message after it is a private error that says so. `help`
+answers anywhere, and says when the channel isn't set up or the person isn't in the
+directory. The usage and errors name the command as the surface gives it
+(`Interaction::Command`'s `name`), never a hard-coded `/agent`. Meridian's rows carry no chat ID, so a `c…` word matches nothing, and the
+source's hint (`Source::hint`) says to name the session by its spawn ID. The answer is
+private and short, within the form's time (below): where the thread opened and where the
+message went. The post is made before the answer, and the wake or the filing after it,
+as for the form.
+
+A command typed again is a new command (on Slack, a new `trigger_id`), so nothing tells
+it from the first: the command's answers never ask for it again once the post may have
+gone out. The send path (`post_checked`) returns how the post went (posted, not posted,
+maybe sent, or still posting at the deadline), and each caller words it. A command whose
+post is still posting answers at once that it is posting, where to look, and not to
+send it again, and once the post lands answers again privately on the command's reply
+handle (`Surface::reply`; on Slack the payload's `response_url`, posted `ephemeral`). A
+post that may have gone out says to look in the channel; one known not to have gone out
+says nothing was sent, and only then to send the command again.
+
+A thread opened by `<project>` in a channel with no project of its own keeps the project
+in its file (`project`), so its later replies, re-files and picker go to that project
+(`Core::thread_project`).
+
 **The form** starts a thread for one session, on any machine the bot reaches. A person opens it in a configured channel
-(on Slack, `/agent`). It has a line naming the machines whose sessions it lists, a session
+(from a Message button on the Home tab or the popup). It has a line naming the machines whose sessions it lists, a session
 field the bot fills as they type, and a message box. Sending it opens a thread in the
 channel with the message and delivers it through `deliver` as that person's choice of the
 session, the way a `to:` line opening a thread is: the session is woken, cold or not, and
@@ -94,9 +137,12 @@ The form is opened for one channel or for several to choose from, all of one pro
 optionally with a session already chosen. `/agent` passes the channel it was typed in and
 no session. The Message button on the [Home tab](#the-home-tab), whose click names no
 channel, passes the channels configured for the session's project (with exactly one, that one; with
-several, the form offers them; with none, there is no button). On Slack the modal carries
+several, the form offers them; with none, there is no button); the popup's passes the
+channel it was opened in. On Slack the modal carries
 its channels and that session to the submission in `private_metadata`, and the submission
-checks the channel and the person again and the session against the listing.
+checks the channel and the person again and the session against the listing. A preset
+session is labelled only from what that person could message in that channel, so a
+button value someone made up shows nothing they couldn't list themselves.
 
 The bot posts the thread's first message, since it can't post as the person. The post
 shows the person's name above their text, and its `text` is their words alone. The
@@ -112,8 +158,9 @@ only the person sees. So the socket acknowledges those envelopes only once they 
 answered. They reach the core on a channel of their own, apart from the event stream, and
 each is answered in its own task, so none waits behind another or behind recovery. The
 core answers within 2.2 s, and the socket gives up at 2.5 s with its own "try again". For
-the command, the socket opens the form (`views.open` with the command's `trigger_id`)
-before it acknowledges, and says so if that failed.
+the command, the socket opens the form or the popup (`views.open` with the command's
+`trigger_id`) before it acknowledges, and says so if that failed. The command's own
+answer travels the same way, as the reply only the person sees.
 
 The options come from the newest listing (`online` in `src/core/online.rs`), kept to
 what can be woken in the channel's project (every configured project for a channel with
@@ -134,7 +181,8 @@ it is sent), and the core remembers the forms it posted for an hour, so a form s
 because the first answer was lost or late, gets that send's outcome and is never posted
 or woken twice. A post known not to have gone out (`not_sent`, `too_large`) is forgotten, so
 sending again posts. One that may have gone out (`maybe_sent`) stays remembered, and the
-error tells the person to look in the channel before using the form again. The wake runs after
+error tells the person to look in the channel, and to send it from a new form if it isn't
+there: the same form sent again gets the same answer. The wake runs after
 the answer, against the listing the submission was checked with, since listing again
 would leave the post unwoken for seconds; a session that ended in between fails its wake
 and is named in the thread as left out. On a `disconnect` frame the socket sends the
@@ -144,7 +192,7 @@ acknowledgements it holds before it reconnects.
 
 **One listing, not one per project.** A source's `list` takes nothing: it gives every
 running primary on every machine it reaches, in every project, configured or not, each
-with `wakeable` and `names`, plus `groups` and `machines` (below). The core keeps the
+with `wakeable` and `names`, plus `groups`, `machines` and `projects` (below). The core keeps the
 newest answer as one snapshot (`src/core/online.rs`), so a refresh is one fan-out, never
 one per project, and the bot's machine never runs two at once. Each caller filters it,
 in one place (`Core::reach`):
@@ -152,8 +200,8 @@ in one place (`Core::reach`):
 | Caller | Candidates it uses |
 |---|---|
 | the wake rule, `to:`, picker clicks, `send --to`, Continue, the picker's menu | `wakeable`, and either in the channel's project or already among the thread's refs |
-| the form, `list` | `wakeable` in the channel's (or the asked) project |
-| the Home tab | all of the owner's, wakeable or not, in every project; Message only where `wakeable` |
+| the form, the command, the popup for someone but the owner, `list` | `wakeable` in the channel's (or the asked) project |
+| the Home tab, the owner's popup | all of the owner's, wakeable or not, in every project; Message only where `wakeable` (and, in the popup, in the channel's project) |
 | the router | all of the owner's from its source, configured projects or not |
 
 `default` is set only where `wakeable` is, so a default agent in an unconfigured project is
@@ -165,7 +213,7 @@ each (`jimyao-pop-os/p41`).
 
 | Caller | Reads |
 |---|---|
-| the form's options and submission, the Home tab | the snapshot, with no wait (Slack's 3 s clock). The Home tab lists again when the newest is over a minute old, or always for Refresh. |
+| the form's options and submission, the command, the popup, the Home tab | the snapshot, with no wait (Slack's 3 s clock). The Home tab lists again when the newest is over a minute old, or always for Refresh. |
 | everything else: the wake rule for each handled message, `to:`, picker clicks, Continue, `send --to`, `list`, the router | a listing no older than 15 s: the newest, the running one if it started since, or else the next, which starts as soon as the running one ends |
 | any caller but the form, for a word that matched nothing | one listing started after the miss, before the word is reported as matching nothing |
 
@@ -548,7 +596,9 @@ reply that arrives mid-wake waits its turn and finds the scope. Wakes happen bef
 the final write, so a crash repeats a notice and never loses one. `handled` holds the last 50 message IDs,
 so a redelivery is dropped. `authors` names the person each of the bot's posts made for
 one (the form's) belongs to. A build older than the form drops `authors` the next time it
-saves the file, and that post then reads as the bot's.
+saves the file, and that post then reads as the bot's. `project` is set only on a thread a person
+filed for a project from a channel with none; a file without it is a thread of its
+channel's project, as every older file is.
 
 A `to:` line that names a word no answering source resolves, while a machine that could
 have it is down, is neither text nor a miss yet. The daemon says once in the thread that
@@ -591,7 +641,7 @@ own refresh briefly overlaps the old connection with the new one. After a crash,
 may count the dead connection for a while, so a restart can be refused until Slack
 drops it; run the service with a restart delay. Web API calls: `chat.postMessage`,
 `reactions.add`, `conversations.replies`, `conversations.history`, `auth.test`,
-`conversations.info`, `views.open`, `views.publish`; a 429 waits out `Retry-After`. A post replaces `<!` with
+`conversations.info`, `views.open`, `views.push`, `views.update`, `views.publish`; a 429 waits out `Retry-After`. A post replaces `<!` with
 `&lt;!` so text from a session can't ping a channel. A post over Slack's 40,000 characters,
 which Slack would cut, is refused before it is sent, for `send` as for `deliver`. A
 channel shared with another
@@ -611,10 +661,11 @@ opening the view to others means deciding what each may see.
 - **Events:** Slack's `app_home_opened` with `tab` `home` (the Messages tab sends the
   same event, and is dropped), and the Refresh click, come in as events. A Message click
   must open a modal within Slack's 3 s, so it is an interaction of its own
-  (`ViewMessage`), answered like the form's command: the core checks the owner and
-  answers with the form, and the socket opens it with the click's `trigger_id` before
-  acknowledging. An answer in words (someone not the owner) opens as a modal of its own,
-  since a Home click has no channel. A click the core didn't answer by the socket's
+  (`ViewMessage`), answered like the command: the core checks the person and the
+  channel as the form does and answers with the form, and the socket opens it with the
+  click's `trigger_id` before acknowledging (in the popup, pushes it). An answer in words
+  (someone the form doesn't allow) opens as a modal of its own, since a Home click has no
+  channel. A click the core didn't answer by the socket's
   2.5 s is only logged: the half second left of the trigger's life is too little to open
   a modal.
 - **Freshness:** opening shows the newest listing at once, with its age, and starts a
@@ -628,6 +679,27 @@ opening the view to others means deciding what each may see.
 - **Layout:** every text is `plain_text`, so nothing a source wrote becomes a mention, a
   link or formatting. Slack shows at most 100 blocks: the view is cut at the end, with a
   line counting the groups not shown in full.
+
+**The popup** is the same view in a modal, opened by `/agent list` in a channel
+(`Core::popup`, rendered by the Home tab's `blocks`). The owner sees all of their agents
+there (`Reader::View`); anyone else who may use the command sees only what they could
+message from that channel (`Reader::Project` for its project), with no count of what else
+runs. Message is on each session the person could message from that channel, and opens
+the form pushed over the popup (`views.push`) with the session chosen and the channel
+fixed to that one.
+
+- **Opening** answers within the command's 3 s with the newest listing, and starts one
+  when that is older than 15 s or there is none. A popup opened while a listing runs says
+  so in its status, and the socket then tells the core the modal's view ID
+  (`ViewOpened` with `ViewAt::Popup`): when that listing lands the core shows the popup
+  again once (`views.update`). The socket hands the core that event with `try_send`, so
+  the acknowledgement never waits behind the event stream; a full queue drops the
+  update, logged. The owner's Refresh lists again and shows it again once after;
+  anyone else's takes a listing no older than 15 s, so a guest can't keep the machines
+  listing.
+- **Nothing is kept for it.** A modal can be closed at any time, and an update to a
+  closed one fails: that is logged at debug level and not retried. The modal carries its
+  channel in `private_metadata`, which is how Refresh and Message know where they are.
 
 ## Client and daemon
 
@@ -697,11 +769,16 @@ and `spawn cancel`. `setup router` runs `--version`, then in the router director
 `activity` and an `idle` object. `activity` of `turn_active`, `starting` or `finalizing`
 is working; otherwise `idle` is idle with its cache deadline. `activity` of `idle` with
 no `idle` object (a primary with idle notifications off) is idle with no stretch and no
-cache deadline: shown as idle, never offered to, since its warmth is unknown. Neither
-means activity is unknown, never cold. `activity` is read first because `idle` means "since the last
+cache deadline: shown as idle, never offered to, since its warmth is unknown. `activity`
+of `waiting` (from Meridian 0.28.6; `idle` is null then) is waiting: the session can't
+go on until its person answers an approval or a question. It is shown as "waiting on
+you" in the owner's own view (the Home tab, the owner's popup) and as "waiting for an
+answer" everywhere others or agents read it (the picker, the form, a guest's popup,
+`list`, the router's model), a person may still choose it (the form, the command, `to:`), and the router never
+offers it an item, as it offers only to what is working or warm. Neither means activity is
+unknown, never cold. `activity` is read first because `idle` means "since the last
 user-loop turn ended": a Claude primary running a turn that something injected (a wake,
-a task notification) keeps its old `since`. The row has no `waiting_on_user`, and the
-source never reports "waiting".
+a task notification) keeps its old `since`.
 
 ### Posting for a person
 
@@ -800,12 +877,18 @@ That answer carries more than candidates. Each candidate has `wakeable`: whether
 from this daemon reaches it, which for Meridian is a running primary in a configured
 project, on any machine it lists. `groups` has one entry per `(machine, project, group)` with
 anything running, with how many of what runs there are not candidates (for Meridian,
-spawns, which is why this listing drops `--primary`) and the project's label. The label
-is the name of the folder most of its primaries run in, since Meridian's rows give each session's own folder, which can
+spawns, which is why this listing drops `--primary`) and the project's label: what
+people are shown in place of its ID (the Home tab and popup, the form's options, the
+picker) and may type for it (`/agent <project>`). The label is the row's `project_name`,
+which Meridian sends from 0.29; before that, the name of the folder most of its primaries run in, since Meridian's rows give each session's own folder, which can
 be a worktree's, and no command gives a project's main checkout. A folder inside
 `<name>.worktrees/` is named `<name>`. A primary that is starting or ending is counted
 nowhere. The view adds the project ID to each of two projects whose labels are the
-same. `machines` has each machine looked on, by ID and name, and whether it answered; a
+same. `projects` names every project the source files for, running anything or not,
+with its label when the source has seen one: for Meridian, each configured project
+with the last label a listing showed for it, kept in memory, so a project whose sessions
+all ended is still typed by name until the daemon restarts; until a listing has shown
+one, only its ID works. `machines` has each machine looked on, by ID and name, and whether it answered; a
 `machine list` that fails is one entry with no name. A row's `desc` (a spawn's prompt
 opening) is never read.
 

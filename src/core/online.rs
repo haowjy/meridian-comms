@@ -64,6 +64,7 @@ pub(super) enum By {
     Thread,
     Client,
     Form,
+    Popup,
     Refresh,
 }
 
@@ -76,6 +77,7 @@ impl By {
             By::Thread => "thread",
             By::Client => "client",
             By::Form => "form",
+            By::Popup => "popup",
             By::Refresh => "refresh",
         }
     }
@@ -100,7 +102,8 @@ pub(super) enum Reader<'a> {
     /// what can be woken in the channel's project (any, for a channel with
     /// none), or is already among the thread's refs.
     Thread { project: Option<&'a str>, refs: &'a [String] },
-    /// The form and `list`: what can be woken in the project.
+    /// The form, the command, a popup for someone but the owner, and `list`:
+    /// what can be woken in the project.
     Project(Option<&'a str>),
     /// The owner's view: every one of the owner's sessions.
     View,
@@ -307,6 +310,6 @@ impl Core {
 }
 
 /// A channel's project: `None` takes any.
-fn in_project(c: &Candidate, project: Option<&str>) -> bool {
+pub(super) fn in_project(c: &Candidate, project: Option<&str>) -> bool {
     project.is_none_or(|p| c.project.as_deref() == Some(p))
 }

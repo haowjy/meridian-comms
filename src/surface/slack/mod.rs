@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::Surface;
-use crate::model::{FailKind, Failure, Interacted, Menu, MenuGroup, Msg, PostRequest, Posted, Sender, SurfaceEvent, View, WhoAmI};
+use crate::model::{FailKind, Failure, Interacted, Menu, MenuGroup, Msg, PostRequest, Posted, Sender, SurfaceEvent, View, ViewAt, WhoAmI};
 use web::{Token, Web};
 
 /// Ids of the picker's blocks and elements; the click reads the menu's choice
@@ -370,7 +370,13 @@ impl Surface for Slack {
         })
     }
 
-    async fn show(&self, viewer: &str, view: &View) -> Result<()> {
-        home::show(self, viewer, view).await
+    async fn reply(&self, reply: &str, text: &str) -> Result<()> {
+        let body = json!({"response_type": "ephemeral", "text": form::escaped(text)});
+        self.web.respond(reply, &body).await?;
+        Ok(())
+    }
+
+    async fn show(&self, viewer: &str, at: &ViewAt, view: &View) -> Result<()> {
+        home::show(self, viewer, at, view).await
     }
 }

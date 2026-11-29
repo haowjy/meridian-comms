@@ -26,7 +26,8 @@ invited to.
     "slash_commands": [
       {
         "command": "/agent",
-        "description": "Message one of Jimmy's agent sessions in a new thread",
+        "description": "Message one of Jimmy's agent sessions, or a project's inbox, in a new thread; or list the sessions",
+        "usage_hint": "<session> <message> · <project> <message> · list · help",
         "should_escape": false
       }
     ]
@@ -63,11 +64,17 @@ What each scope is for:
 | `channels:history`, `groups:history` | Message events, and reading a thread or a channel's recent messages (`read`, recovery) in public and private channels |
 | `channels:read`, `groups:read` | Checking at startup whether a configured channel is shared with another organization |
 | `chat:write` | Posting in threads the bot is in |
-| `commands` | The `/agent` command, which opens the form for starting a thread for one session |
+| `commands` | The `/agent` command, which starts a thread for one session or a project's inbox, or lists the sessions |
 | `reactions:write` | The 👀 reaction on a message that woke someone |
 
 Under Socket Mode the command has no request URL, and the form's session list needs no
 options URL: both arrive over the same connection, with interactivity on.
+
+**An existing app needs the usage hint set by hand.** Slack shows the hint beside
+`/agent` as people type it, and keeps the old one until it is changed: under **Slash
+Commands**, edit `/agent`, and set the usage hint and description to the ones in the
+manifest above (or replace the manifest under **App Manifest**), and reinstall if Slack
+asks.
 
 The Home tab (`app_home`) is the bot's view of the owner's agents, and `app_home_opened`
 tells the daemon someone opened it. Neither needs a scope; without the Home tab on, the

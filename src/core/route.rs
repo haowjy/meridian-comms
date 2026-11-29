@@ -87,7 +87,7 @@ fn describe(c: &Candidate, now: DateTime<Utc>) -> String {
         named("project", &c.project),
         named("agent", &c.label),
         named("work item", &c.group),
-        Some(text::activity(c.activity.as_ref(), now)),
+        Some(text::activity(c.activity.as_ref(), now, false)),
     ]
     .into_iter()
     .flatten()
@@ -484,7 +484,7 @@ impl Core {
         let note = format!(
             "{} offered to `{shown}` ({} when listed)",
             text::clean(item),
-            text::activity(c.activity.as_ref(), now)
+            text::activity(c.activity.as_ref(), now, false)
         );
         match &f.post {
             Some(post) => self.surface.annotate(&t.conversation, &t.thread, post, &note, true).await,

@@ -48,6 +48,21 @@ impl Web {
         self.send(Token::Bot, method, |rb| rb.json(body)).await
     }
 
+    /// Answers a command on its `response_url`, which takes no token. Only
+    /// Slack's own hooks: the URL came in a payload, and nothing else gets
+    /// the text.
+    pub async fn respond(&self, url: &str, body: &Value) -> Result<()> {
+        if !url.starts_with("https://hooks.slack.com/") {
+            anyhow::bail!("the command came with no Slack response URL ({url:?})");
+        }
+        let resp = self.http.post(url).json(body).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            anyhow::bail!("slack response URL: HTTP {status}: {}", resp.text().await.unwrap_or_default());
+        }
+        Ok(())
+    }
+
     async fn send(
         &self,
         token: Token,

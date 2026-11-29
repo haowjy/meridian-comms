@@ -69,6 +69,11 @@ pub trait Source: Send + Sync {
     fn could_be_unchecked(&self, _word: &str, _missing: &[Machine]) -> bool {
         false
     }
+    /// What to type in place of `word`, which names none of this source's
+    /// sessions, when the source can tell what was meant.
+    fn hint(&self, _word: &str) -> Option<String> {
+        None
+    }
     /// Run once when the daemon starts; an error stops it. For what the config
     /// says about this source that only the source's tool can confirm.
     async fn check(&mut self) -> Result<()> {

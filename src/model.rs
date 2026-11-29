@@ -57,6 +57,8 @@ pub struct Candidate {
 pub enum ActivityState {
     Working,
     Idle,
+    /// Can't go on until its person answers an approval or a question. A
+    /// person may still choose it; nothing offers it a message.
     Waiting,
 }
 
@@ -91,6 +93,20 @@ pub struct ListResponse {
     /// missing from `candidates` may run on one that did not.
     #[serde(default)]
     pub machines: Vec<Machine>,
+    /// The projects this source files messages for, whether anything runs in
+    /// them or not.
+    #[serde(default)]
+    pub projects: Vec<InboxProject>,
+}
+
+/// A project a source files messages for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboxProject {
+    pub id: String,
+    /// What people call it, when the source has seen that: the name they
+    /// type for it, and what they are shown in place of its ID.
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 /// One `(machine, project, group)` with something running in it. A later
@@ -100,7 +116,8 @@ pub struct Group {
     /// The machine's ID, as its candidates' refs carry it.
     pub machine: String,
     pub project: String,
-    /// What people call the project, when the source can tell.
+    /// What people call the project, when the source can tell: the name
+    /// they type for it, and what they are shown in place of its ID.
     #[serde(default)]
     pub project_label: Option<String>,
     /// `None`: what runs in no group.
@@ -352,11 +369,19 @@ pub struct Action {
 /// `Response` goes back on.
 #[derive(Debug, Clone)]
 pub enum Interaction {
-    /// A person asked, in `conversation`, for the form that opens a thread
-    /// there for one session.
-    Form { conversation: String, sender: Sender },
-    /// A person clicked Message in the view, which is the owner's alone: the
-    /// form, with the session chosen and the conversations it may use.
+    /// A person typed the command `name` in `conversation`, with `text`
+    /// after it. `id` names this one command, as `form` names a form in
+    /// `Submit`; `reply` is what `Surface::reply` answers it on later.
+    Command {
+        id: String,
+        name: String,
+        conversation: String,
+        sender: Sender,
+        text: String,
+        reply: String,
+    },
+    /// A person clicked Message in a view: the form, with the session chosen
+    /// and the conversations it may use.
     ViewMessage { sender: Sender, to: FormFor },
     /// The form's session field asks what to offer for what was typed, for
     /// the form's first conversation.
@@ -386,6 +411,8 @@ pub enum Response {
     Private(String),
     /// Open the form.
     Form(Form),
+    /// Open a popup with this view, in the conversation it was asked in.
+    Popup(View),
     /// The session field's options. With none, `note` says why, in the
     /// field's place.
     Options { groups: Vec<MenuGroup>, note: Option<String> },
@@ -420,10 +447,11 @@ pub enum FormField {
 pub enum SurfaceEvent {
     Message(Msg),
     Action(Action),
-    /// A person opened their view of the agents (Slack's Home tab).
-    ViewOpened(Sender),
+    /// A person opened their view of the agents (Slack's Home tab), or a
+    /// popup that was shown while a listing ran, and is shown again once.
+    ViewOpened(Sender, ViewAt),
     /// A person asked for their view to be listed again.
-    ViewRefresh(Sender),
+    ViewRefresh(Sender, ViewAt),
     /// The connection is up (first time or after a drop): the core recovers
     /// what was missed before it handles later events.
     Connected,
@@ -514,10 +542,23 @@ pub enum View {
     Agents(Agents),
 }
 
+/// Where a view is shown.
+#[derive(Debug, Clone)]
+pub enum ViewAt {
+    /// The person's own place for it (Slack's Home tab).
+    Home,
+    /// A popup the command opened in `conversation`, named by the surface's
+    /// `id`. A popup can be closed at any time: showing it again may fail.
+    Popup { id: String, conversation: String },
+}
+
 #[derive(Debug, Clone)]
 pub struct Agents {
+    pub title: String,
     /// The line under the title: when it was listed, and which machines answered.
     pub status: String,
+    /// A listing runs: what it finds replaces this.
+    pub refreshing: bool,
     pub projects: Vec<ViewProject>,
     /// What the view says with no project to show.
     pub empty: String,

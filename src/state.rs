@@ -42,6 +42,10 @@ pub struct ThreadState {
     /// ID: each is that person's message (`read`, Continue, the loop limit).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub authors: BTreeMap<String, String>,
+    /// The project the thread's messages go to in a channel with none of its
+    /// own: the one a person filed its first message for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
