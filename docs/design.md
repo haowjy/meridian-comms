@@ -170,7 +170,8 @@ each (`jimyao-pop-os/p41`).
 | any caller but the form, for a word that matched nothing | one listing started after the miss, before the word is reported as matching nothing |
 
 So a handled message waits for a listing only when the newest is over 15 s old: in a busy
-thread, most messages, at about 5 s each on a Raspberry Pi asking one other machine.
+thread, most messages, at about 7 s each on a Raspberry Pi asking two other machines (9 s for the first after
+start, which waits for `machine list`).
 
 **The refresh.** The daemon starts a listing when it starts, and again whenever the newest
 is 4 minutes old, through the same one-at-a-time snapshot, so it never runs a second
